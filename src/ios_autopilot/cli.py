@@ -1,0 +1,789 @@
+"""Click CLI definition for `iap` / `ios-autopilot`."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from typing import Any
+
+import click
+
+from . import __version__
+from .actions import (
+    action_click,
+    action_install,
+    action_key,
+    action_observe,
+    action_open,
+    action_scroll_to,
+    action_snap,
+    action_state,
+    action_swipe,
+    action_syslog,
+    action_tree,
+    action_type,
+    action_wait,
+)
+from .backends import BackendError
+from .batch import parse_batch_steps, run_batch
+from .bridge import BridgeClient, BridgeError
+from .daemon import DEFAULT_IDLE_TIMEOUT, daemon_status, start_daemon, stop_daemon
+from .device import (
+    DeviceError,
+    list_devices,
+    mount_ddi,
+    resolve_device,
+    reveal_developer_mode,
+    sim_boot,
+    sim_get_app_container,
+    sim_privacy,
+    sim_shutdown,
+    sim_terminate,
+)
+from .diagnostics import run_doctor
+
+
+def _emit(ctx: click.Context, data: Any, text: str | None = None) -> None:
+    as_json = bool(ctx.obj.get("json_output"))
+    if as_json:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+    elif text is not None:
+        click.echo(text)
+    else:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _fail(ctx: click.Context, exc: Exception) -> None:
+    if ctx.obj and ctx.obj.get("json_output"):
+        click.echo(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+    else:
+        click.echo(f"Error: {exc}", err=True)
+    raise click.exceptions.Exit(1)
+
+
+def _device(ctx: click.Context):
+    return resolve_device(ctx.obj.get("udid"))
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.version_option(__version__, "-v", "--version", prog_name="ios-autopilot")
+@click.option("-u", "--udid", default=None, help="Target Simulator or physical iPhone UDID (or name).")
+@click.option(
+    "--backend",
+    type=click.Choice(["auto", "simulator", "wda", "coredevice"], case_sensitive=False),
+    default="auto",
+    help="Force a specific execution backend (default: auto).",
+)
+@click.option("--wda-url", default=None, help="WebDriverAgent URL (default: http://127.0.0.1:8100).")
+@click.option("--bridge-port", type=int, default=None, help="In-app #if DEBUG AIDebugBridge port (default: 18282).")
+@click.option("--slow", is_flag=True, help="Multiply wait timeouts by 2.0x for slow hardware.")
+@click.option("--timeout-scale", type=float, default=None, help="Custom timeout multiplier.")
+@click.option("--json", "json_output", is_flag=True, help="Emit structured JSON output.")
+@click.option("--no-daemon", is_flag=True, help="Bypass local `iap daemon` even if running.")
+@click.pass_context
+def cli(
+    ctx: click.Context,
+    udid: str | None,
+    backend: str,
+    wda_url: str | None,
+    bridge_port: int | None,
+    slow: bool,
+    timeout_scale: float | None,
+    json_output: bool,
+    no_daemon: bool,
+) -> None:
+    """iOS Autopilot (`iap`): fast, semantic-first iOS automation for AI agents."""
+    scale = timeout_scale
+    if scale is None:
+        env_scale = os.environ.get("IAP_TIMEOUT_SCALE")
+        if env_scale:
+            try:
+                scale = float(env_scale)
+            except ValueError:
+                scale = 1.0
+        else:
+            scale = 2.0 if slow else 1.0
+    elif slow:
+        scale *= 2.0
+
+    ctx.obj = {
+        "udid": udid,
+        "backend": backend.lower(),
+        "wda_url": wda_url,
+        "bridge_port": bridge_port,
+        "timeout_scale": scale,
+        "json_output": json_output,
+        "no_daemon": no_daemon,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Discovery & Environment Diagnostics
+# ---------------------------------------------------------------------------
+
+@cli.command("doctor")
+@click.pass_context
+def cmd_doctor(ctx: click.Context) -> None:
+    """Inspect Xcode, AXe, pymobiledevice3, simulators, physical iPhones, WDA, and Bridge."""
+    res = run_doctor(wda_url=ctx.obj["wda_url"], bridge_port=ctx.obj["bridge_port"])
+    lines = ["iOS Autopilot Doctor", "-" * 40]
+    for chk in res["checks"]:
+        badge = {"ok": "[OK]  ", "warn": "[WARN]", "error": "[ERR] ", "info": "[INFO]"}.get(chk["status"], "[INFO]")
+        lines.append(f"{badge} {chk['name']}: {chk['detail']}")
+        if chk.get("hint"):
+            lines.append(f"       -> {chk['hint']}")
+    lines.append("-" * 40)
+    lines.append(f"Simulator track : {res['recommended_tiers']['simulator']}")
+    lines.append(f"Physical track  : {res['recommended_tiers']['physical']}")
+    _emit(ctx, res, "\n".join(lines))
+    if not res["ok"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("devices")
+@click.option("--all", "include_shutdown", is_flag=True, help="Include shut-down simulators.")
+@click.pass_context
+def cmd_devices(ctx: click.Context, include_shutdown: bool) -> None:
+    """List booted iOS Simulators and connected physical iPhones."""
+    devs = list_devices(include_shutdown=include_shutdown)
+    payload = {"ok": True, "count": len(devs), "devices": [d.to_dict() for d in devs]}
+    if not devs:
+        text = "No active iOS simulators or physical devices found. Try `iap devices --all` or `iap sim boot`."
+    else:
+        lines = [
+            f"{d.udid}  [{d.kind:9s} | {d.state:9s}]  {d.name} ({d.os_version or d.model})"
+            for d in devs
+        ]
+        text = "\n".join(lines)
+    _emit(ctx, payload, text)
+
+
+@cli.command("prep")
+@click.option("--reveal-dev-mode", is_flag=True, help="Reveal the Developer Mode toggle on a physical iPhone.")
+@click.option("--mount-ddi", "mount_ddi_flag", is_flag=True, help="Auto-mount Developer Disk Image (DDI) on a physical iPhone.")
+@click.pass_context
+def cmd_prep(ctx: click.Context, reveal_dev_mode: bool, mount_ddi_flag: bool) -> None:
+    """Prepare a physical iPhone (Developer Mode + DDI) or boot a Simulator."""
+    try:
+        dev = _device(ctx)
+        if dev.kind == "simulator":
+            booted = sim_boot(dev.udid)
+            res = {"ok": True, "kind": "simulator", "device": booted.to_dict()}
+            _emit(ctx, res, f"Simulator ready: {booted.name} ({booted.udid})")
+            return
+
+        results: dict[str, Any] = {"ok": True, "kind": "physical", "udid": dev.udid, "steps": []}
+        do_both = not reveal_dev_mode and not mount_ddi_flag
+        if reveal_dev_mode or do_both:
+            r = reveal_developer_mode(dev.udid)
+            results["steps"].append({"step": "reveal_developer_mode", **r})
+        if mount_ddi_flag or do_both:
+            m = mount_ddi(dev.udid)
+            results["steps"].append({"step": "mount_ddi", **m})
+        lines = [f"Prepared physical device {dev.name} ({dev.udid}):"]
+        for s in results["steps"]:
+            lines.append(f"  - {s['step']}: {'OK' if s['ok'] else 'WARN'} {s.get('output', '')}".rstrip())
+        _emit(ctx, results, "\n".join(lines))
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+# ---------------------------------------------------------------------------
+# Core UI Observation & Interaction
+# ---------------------------------------------------------------------------
+
+@cli.command("tree")
+@click.option("-i", "--interactive-only", is_flag=True, help="Only list interactive elements.")
+@click.option("--include-offscreen", is_flag=True, help="Do not filter off-screen or SwiftUI ghost nodes.")
+@click.option("--max", "max_elements", type=int, default=120, help="Maximum elements to output.")
+@click.pass_context
+def cmd_tree(ctx: click.Context, interactive_only: bool, include_offscreen: bool, max_elements: int) -> None:
+    """Dump the pruned, indexed iOS accessibility UI tree."""
+    try:
+        res = action_tree(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            interactive_only=interactive_only,
+            include_offscreen=include_offscreen,
+            max_elements=max_elements,
+        )
+        text = res["text"]
+        if res.get("fallback_reason"):
+            text = f"[Fallback {res.get('tier', '')}] {res['fallback_reason']}\n{text}"
+        _emit(ctx, res, text)
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("observe")
+@click.option("-i", "--interactive-only", is_flag=True, help="Only list interactive elements.")
+@click.option("--max", "max_elements", type=int, default=120, help="Maximum elements to output.")
+@click.option("--force-snap", is_flag=True, help="Always attach a lightweight SoM screenshot.")
+@click.pass_context
+def cmd_observe(ctx: click.Context, interactive_only: bool, max_elements: int, force_snap: bool) -> None:
+    """Capture UI tree and auto-attach a SoM screenshot when blind spots are detected."""
+    try:
+        res = action_observe(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            interactive_only=interactive_only,
+            max_elements=max_elements,
+            force_snap=force_snap,
+        )
+        lines = []
+        if res.get("fallback_reason"):
+            lines.append(f"[Fallback {res.get('tier', '')}] {res['fallback_reason']}")
+        lines.append(res["tree"]["text"])
+        if res.get("screenshot"):
+            sc = res["screenshot"]
+            lines.append(f"\n# Attached Screenshot ({'SoM' if sc.get('som') else 'JPEG'}): {sc['path']} ({sc['width']}x{sc['height']}, {sc['bytes']} bytes)")
+        _emit(ctx, res, "\n".join(lines))
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("click")
+@click.option("--index", type=int, default=None, help="Tap cached element [N] from the last `tree`/`observe`.")
+@click.option("--label", "--text", "label", default=None, help="Match element by label/text.")
+@click.option("--id", "identifier", default=None, help="Match element by accessibilityIdentifier.")
+@click.option("--xy", default=None, help="Tap raw logical point coordinates 'X,Y'.")
+@click.option("--exact", is_flag=True, help="Require exact match for --label/--id.")
+@click.option("--instance", type=int, default=0, help="Pick the Nth match (0-indexed).")
+@click.option("--clickable", is_flag=True, help="Only match interactive elements.")
+@click.option("--wait", "wait_timeout", type=float, default=0.0, help="Wait up to N seconds for the element to appear.")
+@click.pass_context
+def cmd_click(
+    ctx: click.Context,
+    index: int | None,
+    label: str | None,
+    identifier: str | None,
+    xy: str | None,
+    exact: bool,
+    instance: int,
+    clickable: bool,
+    wait_timeout: float,
+) -> None:
+    """Tap a UI element by cached index, semantic label/id, or logical coordinates."""
+    try:
+        res = action_click(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            index=index,
+            label=label,
+            identifier=identifier,
+            xy=xy,
+            exact=exact,
+            instance=instance,
+            clickable_only=clickable,
+            wait_timeout=wait_timeout,
+            timeout_scale=ctx.obj["timeout_scale"],
+        )
+        tgt = res.get("target") or {}
+        desc = tgt.get("label") or tgt.get("identifier") or f"({res['x']},{res['y']})"
+        _emit(ctx, res, f"Clicked {desc} @({res['x']},{res['y']}) [{res['backend']}, {res['elapsed_ms']}ms]")
+    except (DeviceError, BackendError, ValueError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("type")
+@click.argument("content")
+@click.option("--index", type=int, default=None, help="Focus cached element [N] before typing.")
+@click.option("--label", "--text", "label", default=None, help="Focus element matching label before typing.")
+@click.option("--id", "identifier", default=None, help="Focus element matching accessibilityIdentifier before typing.")
+@click.option("--clear", is_flag=True, help="Clear existing text before typing.")
+@click.pass_context
+def cmd_type(
+    ctx: click.Context,
+    content: str,
+    index: int | None,
+    label: str | None,
+    identifier: str | None,
+    clear: bool,
+) -> None:
+    """Type ASCII or Unicode/Chinese text into a text field."""
+    try:
+        res = action_type(
+            _device(ctx),
+            content=content,
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            index=index,
+            label=label,
+            identifier=identifier,
+            clear=clear,
+        )
+        _emit(ctx, res, f"Typed {len(content)} chars [{res['backend']}, {res['elapsed_ms']}ms]")
+    except (DeviceError, BackendError, ValueError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("swipe")
+@click.argument("direction", required=False, default=None)
+@click.option("--from", "from_xy", default=None, help="Start point 'X,Y' in logical points.")
+@click.option("--to", "to_xy", default=None, help="End point 'X,Y' in logical points.")
+@click.option("--duration-ms", type=int, default=350, help="Swipe duration in milliseconds.")
+@click.pass_context
+def cmd_swipe(
+    ctx: click.Context,
+    direction: str | None,
+    from_xy: str | None,
+    to_xy: str | None,
+    duration_ms: int,
+) -> None:
+    """Swipe up/down/left/right or between two logical points."""
+    try:
+        res = action_swipe(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            direction=direction,
+            from_xy=from_xy,
+            to_xy=to_xy,
+            duration_ms=duration_ms,
+        )
+        _emit(ctx, res, f"Swiped {res['from']} -> {res['to']} [{res['backend']}, {res['elapsed_ms']}ms]")
+    except (DeviceError, BackendError, ValueError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("scroll-to")
+@click.option("--label", "--text", "label", default=None, help="Scroll until an element with this label/text appears.")
+@click.option("--id", "identifier", default=None, help="Scroll until an element with this accessibilityIdentifier appears.")
+@click.option("--direction", default="up", help="Swipe direction (default: up = scroll down).")
+@click.option("--max-swipes", type=int, default=8, help="Maximum scroll attempts.")
+@click.option("--click", "click_found", is_flag=True, help="Tap the element once found.")
+@click.pass_context
+def cmd_scroll_to(
+    ctx: click.Context,
+    label: str | None,
+    identifier: str | None,
+    direction: str,
+    max_swipes: int,
+    click_found: bool,
+) -> None:
+    """Scroll a list until a matching element appears (with bottom-out detection)."""
+    try:
+        res = action_scroll_to(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            label=label,
+            identifier=identifier,
+            direction=direction,
+            max_swipes=max_swipes,
+            click_found=click_found,
+        )
+        if res["found"]:
+            el = res["element"]
+            msg = f"Found '{el['label'] or el['identifier']}' after {res['swipes']} swipes"
+            if click_found:
+                msg += " and clicked it"
+            _emit(ctx, res, msg)
+        else:
+            _emit(ctx, res, f"Not found after {res['swipes']} swipes ({res.get('reason')})")
+            raise click.exceptions.Exit(1)
+    except (DeviceError, BackendError, ValueError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("key")
+@click.argument("key_name")
+@click.pass_context
+def cmd_key(ctx: click.Context, key_name: str) -> None:
+    """Press a hardware/system key (home, lock, siri, volume-up, volume-down, enter, etc.)."""
+    try:
+        res = action_key(
+            _device(ctx),
+            key=key_name,
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+        )
+        _emit(ctx, res, f"Pressed '{res['key']}' [{res['backend']}, {res['elapsed_ms']}ms]")
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("open")
+@click.argument("target")
+@click.pass_context
+def cmd_open(ctx: click.Context, target: str) -> None:
+    """Launch an app by bundle ID (e.g. com.apple.Preferences) or open a URL/deep link."""
+    try:
+        res = action_open(
+            _device(ctx),
+            target=target,
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+        )
+        _emit(ctx, res, f"Opened {target} [{res.get('backend', '')}]")
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("install")
+@click.argument("app_path")
+@click.pass_context
+def cmd_install(ctx: click.Context, app_path: str) -> None:
+    """Install a `.app` (Simulator) or `.ipa`/`.app` (physical device)."""
+    try:
+        res = action_install(_device(ctx), app_path)
+        _emit(ctx, res, f"Installed {res['installed']} on {res['udid']}")
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("wait")
+@click.option("--label", "--text", "label", default=None, help="Wait for element with this label/text.")
+@click.option("--id", "identifier", default=None, help="Wait for element with this accessibilityIdentifier.")
+@click.option("--gone", is_flag=True, help="Wait until the element disappears instead of appearing.")
+@click.option("--timeout", type=float, default=10.0, help="Maximum seconds to wait.")
+@click.option("--interval", type=float, default=0.25, help="Polling interval in seconds.")
+@click.pass_context
+def cmd_wait(
+    ctx: click.Context,
+    label: str | None,
+    identifier: str | None,
+    gone: bool,
+    timeout: float,
+    interval: float,
+) -> None:
+    """Conditionally poll the UI tree until an element appears or disappears."""
+    try:
+        res = action_wait(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            label=label,
+            identifier=identifier,
+            gone=gone,
+            timeout=timeout,
+            interval=interval,
+            timeout_scale=ctx.obj["timeout_scale"],
+        )
+        _emit(ctx, res, f"Condition met after {res['polls']} polls ({res['elapsed_ms']}ms)")
+    except (DeviceError, BackendError, ValueError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("snap")
+@click.option("--som", is_flag=True, help="Overlay numbered #N Set-of-Mark bounding boxes.")
+@click.option("--out", "out_path", default=None, help="Destination JPEG path.")
+@click.option("--max-width", type=int, default=1080, help="Maximum output image width in pixels.")
+@click.option("--quality", type=int, default=72, help="JPEG compression quality (1-95).")
+@click.pass_context
+def cmd_snap(
+    ctx: click.Context,
+    som: bool,
+    out_path: str | None,
+    max_width: int,
+    quality: int,
+) -> None:
+    """Capture a lightweight JPEG screenshot (optionally with Set-of-Mark overlays)."""
+    try:
+        res = action_snap(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            som=som,
+            out_path=out_path,
+            max_width=max_width,
+            quality=quality,
+        )
+        extra = f", {res['marks']} marks" if som else ""
+        _emit(ctx, res, f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}, {res['elapsed_ms']}ms)")
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("state")
+@click.pass_context
+def cmd_state(ctx: click.Context) -> None:
+    """Inspect active backend, screen dimensions, foreground app, and debug bridge status."""
+    try:
+        res = action_state(
+            _device(ctx),
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            bridge_port=ctx.obj["bridge_port"],
+        )
+        lines = [
+            f"Device : {res['name']} ({res['udid']}, {res['kind']})",
+            f"Backend: {res['backend']} ({res.get('tier', '')})",
+            f"Screen : {res['screen']['width']}x{res['screen']['height']} pt",
+        ]
+        if res.get("active_app"):
+            app = res["active_app"]
+            lines.append(f"App    : {app.get('name') or app.get('bundle_id')} ({app.get('bundle_id')})")
+        if "locked" in res:
+            lines.append(f"Locked : {res['locked']}")
+        br = res.get("bridge") or {}
+        lines.append(f"Bridge : {'reachable' if br.get('reachable') else 'not running'} (127.0.0.1:{br.get('port')})")
+        _emit(ctx, res, "\n".join(lines))
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("syslog")
+@click.option("--predicate", default=None, help="macOS/iOS unified log predicate (Simulator).")
+@click.option("--last", default="30s", help="Lookback window (e.g. 30s, 2m).")
+@click.option("--lines", type=int, default=80, help="Maximum trailing lines to print.")
+@click.pass_context
+def cmd_syslog(ctx: click.Context, predicate: str | None, last: str, lines: int) -> None:
+    """Show recent iOS unified log output."""
+    try:
+        res = action_syslog(_device(ctx), predicate=predicate, last=last, lines=lines)
+        _emit(ctx, res, "\n".join(res.get("lines") or []))
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+# ---------------------------------------------------------------------------
+# White-box `#if DEBUG` AIDebugBridge subcommands
+# ---------------------------------------------------------------------------
+
+@cli.group("bridge")
+def grp_bridge() -> None:
+    """Interact with an app's optional `#if DEBUG` AIDebugBridge (localhost:18282)."""
+
+
+@grp_bridge.command("ping")
+@click.pass_context
+def cmd_bridge_ping(ctx: click.Context) -> None:
+    """Check whether the in-app `#if DEBUG` bridge is reachable."""
+    try:
+        res = BridgeClient(port=ctx.obj["bridge_port"]).ping()
+        _emit(ctx, res, f"Bridge OK ({res['elapsed_ms']}ms): {json.dumps(res['data'], ensure_ascii=False)}")
+    except BridgeError as exc:
+        _fail(ctx, exc)
+
+
+@grp_bridge.command("state")
+@click.pass_context
+def cmd_bridge_state(ctx: click.Context) -> None:
+    """Fetch structured JSON app state from `/debug/state` (~10ms)."""
+    try:
+        res = BridgeClient(port=ctx.obj["bridge_port"]).state()
+        _emit(ctx, res, json.dumps(res["data"], ensure_ascii=False, indent=2))
+    except BridgeError as exc:
+        _fail(ctx, exc)
+
+
+@grp_bridge.command("route")
+@click.argument("path")
+@click.option("-p", "--param", "params", multiple=True, help="Extra query param in key=value format.")
+@click.pass_context
+def cmd_bridge_route(ctx: click.Context, path: str, params: tuple[str, ...]) -> None:
+    """Jump directly to an in-app screen/route via `/debug/route`."""
+    try:
+        parsed: dict[str, str] = {}
+        for item in params:
+            if "=" not in item:
+                raise ValueError(f"Invalid --param '{item}'. Expected key=value.")
+            k, v = item.split("=", 1)
+            parsed[k] = v
+        res = BridgeClient(port=ctx.obj["bridge_port"]).route(path, params=parsed or None)
+        _emit(ctx, res, f"Routed to '{path}' ({res['elapsed_ms']}ms): {json.dumps(res['data'], ensure_ascii=False)}")
+    except (BridgeError, ValueError) as exc:
+        _fail(ctx, exc)
+
+
+@grp_bridge.command("reset")
+@click.pass_context
+def cmd_bridge_reset(ctx: click.Context) -> None:
+    """Reset app state via `/debug/reset`."""
+    try:
+        res = BridgeClient(port=ctx.obj["bridge_port"]).reset()
+        _emit(ctx, res, f"Reset OK ({res['elapsed_ms']}ms): {json.dumps(res['data'], ensure_ascii=False)}")
+    except BridgeError as exc:
+        _fail(ctx, exc)
+
+
+@grp_bridge.command("call")
+@click.argument("path")
+@click.option("-X", "--method", default="GET", help="HTTP method (GET or POST).")
+@click.option("--body", default=None, help="Optional JSON request body.")
+@click.pass_context
+def cmd_bridge_call(ctx: click.Context, path: str, method: str, body: str | None) -> None:
+    """Call a custom debug bridge endpoint (e.g. `/debug/countries?search=Japan`)."""
+    try:
+        body_obj = json.loads(body) if body else None
+        res = BridgeClient(port=ctx.obj["bridge_port"]).call(path, method=method, body=body_obj)
+        _emit(ctx, res, json.dumps(res["data"], ensure_ascii=False, indent=2))
+    except (BridgeError, json.JSONDecodeError) as exc:
+        _fail(ctx, exc)
+
+
+# ---------------------------------------------------------------------------
+# Simulator lifecycle & sandbox utilities (`iap sim ...`)
+# ---------------------------------------------------------------------------
+
+@cli.group("sim")
+def grp_sim() -> None:
+    """Manage iOS Simulators (`boot`, `shutdown`, `terminate`, `privacy`, `container`)."""
+
+
+@grp_sim.command("boot")
+@click.argument("target", required=False, default=None)
+@click.pass_context
+def cmd_sim_boot(ctx: click.Context, target: str | None) -> None:
+    """Boot a simulator by UDID/name (or the first available iPhone simulator)."""
+    try:
+        dev = sim_boot(target or ctx.obj["udid"])
+        _emit(ctx, {"ok": True, "device": dev.to_dict()}, f"Booted {dev.name} ({dev.udid}, {dev.os_version})")
+    except DeviceError as exc:
+        _fail(ctx, exc)
+
+
+@grp_sim.command("shutdown")
+@click.argument("target", required=False, default=None)
+@click.pass_context
+def cmd_sim_shutdown(ctx: click.Context, target: str | None) -> None:
+    """Shut down a running simulator."""
+    try:
+        udid = target or ctx.obj["udid"] or resolve_device(None).udid
+        res = sim_shutdown(udid)
+        _emit(ctx, res, f"Shut down simulator {udid}")
+    except DeviceError as exc:
+        _fail(ctx, exc)
+
+
+@grp_sim.command("terminate")
+@click.argument("bundle_id")
+@click.pass_context
+def cmd_sim_terminate(ctx: click.Context, bundle_id: str) -> None:
+    """Force-stop an app running in a Simulator."""
+    try:
+        dev = _device(ctx)
+        res = sim_terminate(dev.udid, bundle_id)
+        _emit(ctx, res, f"Terminated {bundle_id} on {dev.name}")
+    except DeviceError as exc:
+        _fail(ctx, exc)
+
+
+@grp_sim.command("privacy")
+@click.argument("action", type=click.Choice(["grant", "revoke", "reset"]))
+@click.argument("service")
+@click.argument("bundle_id")
+@click.pass_context
+def cmd_sim_privacy(ctx: click.Context, action: str, service: str, bundle_id: str) -> None:
+    """Grant, revoke, or reset Simulator privacy permissions (e.g. photos, location, all)."""
+    try:
+        dev = _device(ctx)
+        res = sim_privacy(dev.udid, action, service, bundle_id)
+        _emit(ctx, res, f"Privacy {action} '{service}' for {bundle_id} on {dev.name}")
+    except DeviceError as exc:
+        _fail(ctx, exc)
+
+
+@grp_sim.command("container")
+@click.argument("bundle_id")
+@click.option("--type", "container_type", default="data", help="Container type: data, app, groups (default: data).")
+@click.pass_context
+def cmd_sim_container(ctx: click.Context, bundle_id: str, container_type: str) -> None:
+    """Print the local macOS filesystem path of a Simulator app's sandbox container."""
+    try:
+        dev = _device(ctx)
+        path = sim_get_app_container(dev.udid, bundle_id, container=container_type)
+        _emit(ctx, {"ok": True, "udid": dev.udid, "bundle_id": bundle_id, "path": path}, path)
+    except DeviceError as exc:
+        _fail(ctx, exc)
+
+
+# ---------------------------------------------------------------------------
+# Batch & Daemon
+# ---------------------------------------------------------------------------
+
+@cli.command("batch")
+@click.option("-c", "--commands", "commands_text", default=None, help="Semicolon-separated commands to run.")
+@click.option("-f", "--file", "file_path", default=None, help="Script/JSON file path (or '-' for stdin).")
+@click.option("--continue-on-error", is_flag=True, help="Keep executing subsequent steps after an error.")
+@click.option("--step-json", is_flag=True, help="Capture each step's structured JSON output.")
+@click.pass_context
+def cmd_batch(
+    ctx: click.Context,
+    commands_text: str | None,
+    file_path: str | None,
+    continue_on_error: bool,
+    step_json: bool,
+) -> None:
+    """Run multiple `iap` commands in a single process sharing warm backend sessions."""
+    try:
+        steps = parse_batch_steps(commands_text=commands_text, file_path=file_path)
+        res = run_batch(
+            cli,
+            steps=steps,
+            udid=ctx.obj["udid"],
+            backend=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+            bridge_port=ctx.obj["bridge_port"],
+            timeout_scale=ctx.obj["timeout_scale"],
+            continue_on_error=continue_on_error,
+            step_json=step_json,
+        )
+        lines = [
+            f"Batch: {res['steps_passed']}/{res['steps_total']} passed in {res['elapsed_ms']}ms"
+        ]
+        for r in res["results"]:
+            badge = "OK  " if r["ok"] else "FAIL"
+            detail = r.get("output") or r.get("error") or ""
+            first = detail.splitlines()[0] if detail else ""
+            lines.append(f"  [{r['step']}] {badge} {' '.join(r['cmd'])} ({r['elapsed_ms']}ms) {first}".rstrip())
+        _emit(ctx, res, "\n".join(lines))
+        if not res["ok"]:
+            raise click.exceptions.Exit(1)
+    except (DeviceError, BackendError, ValueError, json.JSONDecodeError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.group("daemon")
+def grp_daemon() -> None:
+    """Manage the local Unix-socket daemon (keeps `axe serve` & WDA sessions warm)."""
+
+
+@grp_daemon.command("start")
+@click.option("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT, help="Idle auto-exit timeout in seconds.")
+@click.option("--foreground", is_flag=True, help="Run in foreground instead of detaching.")
+@click.pass_context
+def cmd_daemon_start(ctx: click.Context, idle_timeout: int, foreground: bool) -> None:
+    """Start the local Unix-socket daemon."""
+    try:
+        res = start_daemon(idle_timeout=idle_timeout, foreground=foreground)
+        status = "already running" if res.get("already_running") else "started"
+        _emit(ctx, res, f"Daemon {status} (pid={res.get('pid')}, socket={res['socket']})")
+    except Exception as exc:
+        _fail(ctx, exc)
+
+
+@grp_daemon.command("status")
+@click.pass_context
+def cmd_daemon_status(ctx: click.Context) -> None:
+    """Check whether the local daemon is running."""
+    res = daemon_status()
+    if res.get("running"):
+        msg = (
+            f"Daemon running (pid={res.get('pid')}, uptime={res.get('uptime_sec')}s, "
+            f"requests={res.get('requests_served')}, cached={res.get('cached_backends')})"
+        )
+    else:
+        msg = f"Daemon not running (socket={res['socket']})"
+    _emit(ctx, res, msg)
+
+
+@grp_daemon.command("stop")
+@click.pass_context
+def cmd_daemon_stop(ctx: click.Context) -> None:
+    """Stop the local daemon and cleanly close cached `axe serve` / WDA sessions."""
+    res = stop_daemon()
+    _emit(ctx, res, f"Daemon stopped (socket={res['socket']})")
+
+
+def main() -> None:
+    cli(prog_name="iap")
+
+
+if __name__ == "__main__":
+    main()

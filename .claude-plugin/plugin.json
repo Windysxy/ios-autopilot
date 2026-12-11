@@ -1,0 +1,28 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "ios-autopilot",
+  "version": "0.1.0",
+  "description": "Fast, semantic-first iOS Simulator & Real Device automation and debugging skills (ios-autopilot CLI + ios-ai-friendly engineering playbook).",
+  "author": {
+    "name": "Windysxy"
+  },
+  "homepage": "https://github.com/Windysxy/ios-autopilot",
+  "repository": "https://github.com/Windysxy/ios-autopilot",
+  "license": "MIT",
+  "keywords": [
+    "ios",
+    "simulator",
+    "xcode",
+    "webdriveragent",
+    "axe",
+    "pymobiledevice3",
+    "ai-agent",
+    "automation",
+    "debugging",
+    "mobile-testing"
+  ],
+  "skills": [
+    "./skills/ios-autopilot",
+    "./skills/ios-ai-friendly"
+  ]
+}

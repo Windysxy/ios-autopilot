@@ -1,0 +1,122 @@
+"""Shared data models for iOS Autopilot."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Bounds:
+    """Rectangle in iOS logical points (origin top-left)."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return (self.x + self.width // 2, self.y + self.height // 2)
+
+    @property
+    def right(self) -> int:
+        return self.x + self.width
+
+    @property
+    def bottom(self) -> int:
+        return self.y + self.height
+
+    def to_dict(self) -> dict[str, int]:
+        return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
+
+
+@dataclass
+class DeviceInfo:
+    """Unified description of an iOS Simulator or physical iOS device."""
+
+    udid: str
+    name: str
+    kind: str  # "simulator" | "physical"
+    state: str  # "booted" | "shutdown" | "connected" | "available" | ...
+    os_version: str = ""
+    model: str = ""
+    connection: str = ""  # "local" | "usb" | "network"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class UIElement:
+    """A pruned, semantic UI element ready for LLM reasoning and indexing."""
+
+    index: int
+    role: str
+    label: str = ""
+    identifier: str = ""
+    value: str = ""
+    bounds: Bounds | None = None
+    enabled: bool = True
+    interactive: bool = False
+    traits: str = ""
+
+    def display_label(self) -> str:
+        return self.label or self.value or self.identifier
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "role": self.role,
+            "label": self.label,
+            "identifier": self.identifier,
+            "value": self.value,
+            "bounds": self.bounds.to_dict() if self.bounds else None,
+            "enabled": self.enabled,
+            "interactive": self.interactive,
+            "traits": self.traits,
+        }
+
+
+@dataclass
+class TreeSnapshot:
+    """Result of capturing and pruning an iOS UI accessibility tree."""
+
+    udid: str
+    backend: str
+    screen_width: int
+    screen_height: int
+    elements: list[UIElement] = field(default_factory=list)
+    total_raw_nodes: int = 0
+    ghost_nodes_filtered: int = 0
+    warnings: list[str] = field(default_factory=list)
+    elapsed_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "udid": self.udid,
+            "backend": self.backend,
+            "screen": {"width": self.screen_width, "height": self.screen_height},
+            "total_raw_nodes": self.total_raw_nodes,
+            "ghost_nodes_filtered": self.ghost_nodes_filtered,
+            "element_count": len(self.elements),
+            "warnings": list(self.warnings),
+            "elapsed_ms": round(self.elapsed_ms, 1),
+            "elements": [el.to_dict() for el in self.elements],
+        }
+
+
+@dataclass
+class DoctorCheck:
+    """Single read-only environment/device diagnostic check."""
+
+    name: str
+    status: str  # "ok" | "warn" | "error" | "info"
+    detail: str
+    hint: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        data = {"name": self.name, "status": self.status, "detail": self.detail}
+        if self.hint:
+            data["hint"] = self.hint
+        return data
