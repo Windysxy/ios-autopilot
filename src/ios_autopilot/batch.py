@@ -21,6 +21,7 @@ from .device import resolve_device
 
 _POSITIONAL_KEYS = {
     "open": ("target",),
+    "terminate": ("bundle_id",),
     "key": ("key", "key_name"),
     "swipe": ("direction",),
     "type": ("content", "text"),
@@ -49,6 +50,7 @@ _FLAG_ALIASES = {
     "no_verify": "--no-verify",
     "process": "--process",
     "user_only": "--user-only",
+    "cold": "--cold",
 }
 
 

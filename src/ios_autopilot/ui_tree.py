@@ -599,10 +599,11 @@ def _cache_path(udid: str) -> Path:
     return cache_dir / f"{safe}.json"
 
 
-def save_element_cache(snapshot: TreeSnapshot) -> None:
+def save_element_cache(snapshot: TreeSnapshot, mode: str = "full") -> None:
     try:
         payload = snapshot.to_dict()
         payload["cached_at"] = time.time()
+        payload["mode"] = mode
         _cache_path(snapshot.udid).write_text(
             json.dumps(payload, ensure_ascii=False),
             encoding="utf-8",

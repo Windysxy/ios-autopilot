@@ -12,6 +12,8 @@ from . import __version__
 from .actions import (
     action_apps,
     action_click,
+    action_crash_latest,
+    action_crash_list,
     action_install,
     action_key,
     action_observe,
@@ -21,6 +23,7 @@ from .actions import (
     action_state,
     action_swipe,
     action_syslog,
+    action_terminate,
     action_tree,
     action_type,
     action_wait,
@@ -42,6 +45,7 @@ from .device import (
     sim_terminate,
 )
 from .diagnostics import run_doctor
+from .wda_manager import wda_restart, wda_start, wda_status, wda_stop
 
 
 def _emit(ctx: click.Context, data: Any, text: str | None = None) -> None:
@@ -360,6 +364,8 @@ def cmd_click(
             desc = f"{role} '{lbl}'".strip() if role else lbl
 
         extras = [res["backend"], f"{res['elapsed_ms']}ms"]
+        if res.get("quiescence_bypass"):
+            extras.append("quiescence_bypass")
         match_count = res.get("match_count", 1)
         if match_count and match_count > 1:
             extras.append(f"matched {match_count} (picked #{res.get('picked_instance', 0)})")
@@ -503,8 +509,9 @@ def cmd_key(ctx: click.Context, key_name: str) -> None:
 
 @cli.command("open")
 @click.argument("target")
+@click.option("--cold", is_flag=True, help="Terminate the app first for a clean cold launch.")
 @click.pass_context
-def cmd_open(ctx: click.Context, target: str) -> None:
+def cmd_open(ctx: click.Context, target: str, cold: bool) -> None:
     """Launch an app by bundle ID (e.g. com.apple.Preferences) or open a URL/deep link."""
     try:
         res = action_open(
@@ -512,8 +519,27 @@ def cmd_open(ctx: click.Context, target: str) -> None:
             target=target,
             backend_pref=ctx.obj["backend"],
             wda_url=ctx.obj["wda_url"],
+            cold=cold,
         )
-        _emit(ctx, res, f"Opened {target} [{res.get('backend', '')}]")
+        cold_note = ", cold" if res.get("cold_launch") else ""
+        _emit(ctx, res, f"Opened {target} [{res.get('backend', '')}{cold_note}]")
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.command("terminate")
+@click.argument("bundle_id")
+@click.pass_context
+def cmd_terminate(ctx: click.Context, bundle_id: str) -> None:
+    """Force-stop an app by bundle ID on either a Simulator or a physical iPhone."""
+    try:
+        res = action_terminate(
+            _device(ctx),
+            bundle_id=bundle_id,
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+        )
+        _emit(ctx, res, f"Terminated {bundle_id} [{res.get('backend') or res.get('via', '')}]")
     except (DeviceError, BackendError) as exc:
         _fail(ctx, exc)
 
@@ -588,7 +614,8 @@ def cmd_snap(
             quality=quality,
         )
         extra = f", {res['marks']} marks" if som else ""
-        _emit(ctx, res, f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}, {res['elapsed_ms']}ms)")
+        via = f", via={res['screenshot_via']}" if res.get("screenshot_via") else ""
+        _emit(ctx, res, f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}{via}, {res['elapsed_ms']}ms)")
     except (DeviceError, BackendError) as exc:
         _fail(ctx, exc)
 
@@ -623,15 +650,160 @@ def cmd_state(ctx: click.Context) -> None:
 
 @cli.command("syslog")
 @click.option("--process", default=None, help="Filter logs by process name (shorthand for process == \"...\").")
-@click.option("--predicate", default=None, help="macOS/iOS unified log predicate (Simulator).")
-@click.option("--last", default="30s", help="Lookback window (e.g. 30s, 2m).")
+@click.option("--predicate", default=None, help="Unified log predicate (Simulator) or substring match (physical).")
+@click.option("--last", default="30s", help="Simulator lookback window (e.g. 30s, 2m).")
+@click.option("--duration", type=float, default=3.0, help="Physical live-stream capture duration in seconds.")
 @click.option("--lines", type=int, default=80, help="Maximum trailing lines to print.")
 @click.pass_context
-def cmd_syslog(ctx: click.Context, process: str | None, predicate: str | None, last: str, lines: int) -> None:
-    """Show recent iOS unified log output."""
+def cmd_syslog(
+    ctx: click.Context,
+    process: str | None,
+    predicate: str | None,
+    last: str,
+    duration: float,
+    lines: int,
+) -> None:
+    """Show recent iOS unified logs (Simulator lookback or physical bounded live stream)."""
     try:
-        res = action_syslog(_device(ctx), predicate=predicate, process=process, last=last, lines=lines)
+        res = action_syslog(
+            _device(ctx),
+            predicate=predicate,
+            process=process,
+            last=last,
+            lines=lines,
+            duration=duration,
+        )
         _emit(ctx, res, "\n".join(res.get("lines") or []))
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+# ---------------------------------------------------------------------------
+# Physical Device Crash Logs & WDA Lifecycle (`iap crash`, `iap wda`)
+# ---------------------------------------------------------------------------
+
+@cli.group("crash")
+def grp_crash() -> None:
+    """Inspect physical iOS crash reports and distinguish real crashes from Jetsam OOM."""
+
+
+@grp_crash.command("ls")
+@click.option("--limit", type=int, default=20, help="Maximum reports to list.")
+@click.option("--process", default=None, help="Filter crash filenames by process/app name.")
+@click.pass_context
+def cmd_crash_ls(ctx: click.Context, limit: int, process: str | None) -> None:
+    """List recent crash / Jetsam reports on a physical iPhone."""
+    try:
+        res = action_crash_list(_device(ctx), limit=limit, process=process)
+        items = res["crashes"]
+        if not items:
+            text = "No matching crash reports found."
+        else:
+            lines = [f"# {len(items)} recent crash/Jetsam reports"]
+            for c in items:
+                lines.append(f"[{c['kind']:10s}] {c['path']}")
+            text = "\n".join(lines)
+        _emit(ctx, res, text)
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@grp_crash.command("latest")
+@click.option("--process", default=None, help="Filter by process/app name.")
+@click.option("--lines", type=int, default=45, help="Maximum excerpt lines to show.")
+@click.pass_context
+def cmd_crash_latest(ctx: click.Context, process: str | None, lines: int) -> None:
+    """Pull and summarize the newest crash or Jetsam OOM report."""
+    try:
+        res = action_crash_latest(_device(ctx), process=process, max_lines=lines)
+        if not res.get("found"):
+            _emit(ctx, res, res.get("message", "No crash reports found."))
+            return
+        header = [
+            f"File     : {res['file']['path']}",
+            f"Kind     : {res['kind']} ({'Jetsam OOM' if res.get('is_jetsam_oom') else 'App Crash'})",
+        ]
+        if res.get("process"):
+            header.append(f"Process  : {res['process']}")
+        if res.get("exception"):
+            header.append(f"Exception: {res['exception']}")
+        header.append("-" * 40)
+        header.append(res.get("excerpt", ""))
+        _emit(ctx, res, "\n".join(header))
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@cli.group("wda")
+def grp_wda() -> None:
+    """Manage physical-device WebDriverAgent lifecycle (`start`, `restart`, `stop`, `status`)."""
+
+
+@grp_wda.command("start")
+@click.option("--bundle-id", default=None, help="WDA runner bundle ID (auto-discovered if omitted).")
+@click.option("--port", type=int, default=8100, help="Local forwarded port (default: 8100).")
+@click.option("--timeout", type=float, default=25.0, help="Seconds to wait for WDA `/status`.")
+@click.pass_context
+def cmd_wda_start(ctx: click.Context, bundle_id: str | None, port: int, timeout: float) -> None:
+    """Clean stale WDA processes, launch installed WDA, and start USB port forwarding."""
+    try:
+        res = wda_start(_device(ctx), bundle_id=bundle_id, port=port, timeout=timeout)
+        if res.get("already_running"):
+            msg = f"WDA already running on http://127.0.0.1:{res['port']}"
+        else:
+            msg = (
+                f"WDA started on http://127.0.0.1:{res['port']} ({res['bundle_id']}, "
+                f"xcuitest_pid={res['xcuitest_pid']}, forward_pid={res['forward_pid']}, {res['elapsed_ms']}ms)"
+            )
+        _emit(ctx, res, msg)
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@grp_wda.command("restart")
+@click.option("--bundle-id", default=None, help="WDA runner bundle ID (auto-discovered if omitted).")
+@click.option("--port", type=int, default=8100, help="Local forwarded port (default: 8100).")
+@click.option("--timeout", type=float, default=25.0, help="Seconds to wait for WDA `/status`.")
+@click.pass_context
+def cmd_wda_restart(ctx: click.Context, bundle_id: str | None, port: int, timeout: float) -> None:
+    """Stop stale WDA + forwarder and launch a fresh WDA session."""
+    try:
+        res = wda_restart(_device(ctx), bundle_id=bundle_id, port=port, timeout=timeout)
+        msg = (
+            f"WDA restarted on http://127.0.0.1:{res['port']} ({res.get('bundle_id')}, "
+            f"xcuitest_pid={res.get('xcuitest_pid')}, forward_pid={res.get('forward_pid')})"
+        )
+        _emit(ctx, res, msg)
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@grp_wda.command("stop")
+@click.option("--port", type=int, default=8100, help="Local forwarded port (default: 8100).")
+@click.pass_context
+def cmd_wda_stop(ctx: click.Context, port: int) -> None:
+    """Stop managed WDA runner, USB forwarder, and lingering on-device WDA processes."""
+    try:
+        res = wda_stop(_device(ctx), port=port)
+        _emit(ctx, res, f"WDA stopped (killed_local={res['killed_local_pids']}, device_pkill={res['device_pkill_ok']})")
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
+@grp_wda.command("status")
+@click.option("--port", type=int, default=8100, help="Local forwarded port (default: 8100).")
+@click.pass_context
+def cmd_wda_status(ctx: click.Context, port: int) -> None:
+    """Check managed WDA PIDs and `/status` reachability."""
+    try:
+        res = wda_status(_device(ctx), port=port)
+        state = "reachable" if res["reachable"] else "not reachable"
+        _emit(
+            ctx,
+            res,
+            f"WDA {state} on http://127.0.0.1:{res['port']} "
+            f"(xcuitest_alive={res['xcuitest_alive']}, forward_alive={res['forward_alive']})",
+        )
     except (DeviceError, BackendError) as exc:
         _fail(ctx, exc)
 
@@ -876,6 +1048,18 @@ def cmd_daemon_restart(ctx: click.Context, idle_timeout: int) -> None:
     try:
         res = restart_daemon(idle_timeout=idle_timeout)
         _emit(ctx, res, f"Daemon restarted (pid={res.get('pid')}, socket={res['socket']})")
+    except Exception as exc:
+        _fail(ctx, exc)
+
+
+@grp_daemon.command("reset")
+@click.option("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT, help="Idle auto-exit timeout in seconds.")
+@click.pass_context
+def cmd_daemon_reset(ctx: click.Context, idle_timeout: int) -> None:
+    """Alias for `iap daemon restart` (recycles cached `axe serve` / WDA sessions)."""
+    try:
+        res = restart_daemon(idle_timeout=idle_timeout)
+        _emit(ctx, res, f"Daemon reset (pid={res.get('pid')}, socket={res['socket']})")
     except Exception as exc:
         _fail(ctx, exc)
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import select
+import subprocess
 import tempfile
 import time
 from typing import Any
@@ -11,12 +13,16 @@ from .backends import BackendError, get_backend
 from .bridge import BridgeClient, BridgeError
 from .device import (
     DeviceInfo,
+    crash_latest,
+    crash_list,
     find_executable,
     list_apps,
     physical_install,
+    physical_terminate,
     pymobiledevice3_cmd,
     run_cmd,
     sim_install,
+    sim_terminate,
 )
 from .models import Bounds, UIElement
 from .ui_tree import format_tree_text, load_element_cache, save_element_cache
@@ -63,11 +69,12 @@ def _match_elements(
     return matches
 
 
-def _element_from_cache(udid: str, index: int) -> tuple[UIElement, float | None]:
+def _element_from_cache(udid: str, index: int) -> tuple[UIElement, float | None, str]:
     cached = load_element_cache(udid)
     if not cached:
         raise BackendError("No cached UI tree for this device. Run `iap tree` or `iap observe` first.")
     age_sec = cached.get("age_sec")
+    mode = str(cached.get("mode") or "unknown")
     for item in cached.get("elements") or []:
         if int(item.get("index", -1)) == index:
             b = item.get("bounds")
@@ -85,8 +92,8 @@ def _element_from_cache(udid: str, index: int) -> tuple[UIElement, float | None]
                 window_index=int(item.get("window_index", 0)),
                 visible=bool(item.get("visible", True)),
             )
-            return el, age_sec if isinstance(age_sec, (int, float)) else None
-    raise BackendError(f"Element index [{index}] not found in cached UI tree. Re-run `iap tree`.")
+            return el, (age_sec if isinstance(age_sec, (int, float)) else None), mode
+    raise BackendError(f"Element index [{index}] not found in cached UI tree (mode={mode}). Re-run `iap tree`.")
 
 
 def _parse_xy(xy: str) -> tuple[int, int]:
@@ -114,7 +121,8 @@ def action_tree(
         top_window=top_window,
         max_elements=max_elements,
     )
-    save_element_cache(snap)
+    mode = "interactive" if interactive_only else ("top_window" if top_window else "full")
+    save_element_cache(snap, mode=mode)
     data = snap.to_dict()
     data["text"] = format_tree_text(snap)
     data["tier"] = be.tier
@@ -143,7 +151,7 @@ def action_snap(
             sw, sh = be.get_screen_size()
             try:
                 snap = be.get_tree(interactive_only=True)
-                save_element_cache(snap)
+                save_element_cache(snap, mode="som")
                 elements = snap.elements
                 if snap.screen_width > 0 and snap.screen_height > 0:
                     sw, sh = snap.screen_width, snap.screen_height
@@ -173,6 +181,9 @@ def action_snap(
     result["backend"] = be.name
     result["tier"] = be.tier
     result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    shot_via = getattr(be, "last_screenshot_via", None)
+    if shot_via and shot_via != "wda":
+        result["screenshot_via"] = shot_via
     if be.fallback_reason:
         result["fallback_reason"] = be.fallback_reason
     return result
@@ -216,7 +227,8 @@ def action_observe(
             )
             snap = fallback_snap
 
-        save_element_cache(snap)
+        eff_mode = "full" if auto_fallback_note else ("interactive" if interactive_only else ("top_window" if top_window else "full"))
+        save_element_cache(snap, mode=eff_mode)
         tree_data = snap.to_dict()
         tree_data["text"] = format_tree_text(snap)
         if any(
@@ -280,19 +292,20 @@ def action_click(
         return res
 
     if index is not None:
-        el, age_sec = _element_from_cache(device.udid, index)
+        el, age_sec, cache_mode = _element_from_cache(device.udid, index)
         if not el.bounds:
             raise BackendError(f"Cached element [{index}] has no screen coordinates.")
         cx, cy = el.bounds.center
         res = be.tap(cx, cy)
         res["target"] = el.to_dict()
         res["from_cache_index"] = index
+        res["cache_mode"] = cache_mode
         if age_sec is not None:
             res["cache_age_sec"] = age_sec
             if age_sec > _cache_stale_sec():
                 res["cache_stale"] = True
                 res["warning"] = (
-                    f"Element cache is {age_sec:.0f}s old; if the screen changed, re-run `iap tree` before using --index."
+                    f"Element cache ({cache_mode}) is {age_sec:.0f}s old; if the screen changed, re-run `iap tree` before using --index."
                 )
         return res
 
@@ -511,9 +524,68 @@ def action_open(
     target: str,
     backend_pref: str = "auto",
     wda_url: str | None = None,
+    cold: bool = False,
 ) -> dict[str, Any]:
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    return be.open_app(target)
+    if cold and "://" not in target:
+        try:
+            be.terminate_app(target)
+        except Exception:
+            if device.kind == "simulator":
+                sim_terminate(device.udid, target)
+            else:
+                try:
+                    physical_terminate(device.udid, target)
+                except Exception:
+                    pass
+        time.sleep(0.3)
+    res = be.open_app(target)
+    if cold and "://" not in target:
+        res["cold_launch"] = True
+    return res
+
+
+def action_terminate(
+    device: DeviceInfo,
+    bundle_id: str,
+    backend_pref: str = "auto",
+    wda_url: str | None = None,
+) -> dict[str, Any]:
+    if device.kind == "simulator":
+        res = sim_terminate(device.udid, bundle_id)
+        res["backend"] = "simulator"
+        return res
+    try:
+        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+        return be.terminate_app(bundle_id)
+    except Exception:
+        return physical_terminate(device.udid, bundle_id)
+
+
+def action_crash_list(
+    device: DeviceInfo,
+    limit: int = 20,
+    process: str | None = None,
+) -> dict[str, Any]:
+    if device.kind != "physical":
+        raise BackendError("`iap crash` inspects physical device crash reports via pymobiledevice3.")
+    entries = crash_list(device.udid, limit=limit, process=process)
+    return {
+        "ok": True,
+        "udid": device.udid,
+        "count": len(entries),
+        "crashes": entries,
+    }
+
+
+def action_crash_latest(
+    device: DeviceInfo,
+    process: str | None = None,
+    max_lines: int = 45,
+) -> dict[str, Any]:
+    if device.kind != "physical":
+        raise BackendError("`iap crash` inspects physical device crash reports via pymobiledevice3.")
+    return crash_latest(device.udid, process=process, max_lines=max_lines)
 
 
 def action_install(device: DeviceInfo, app_path: str) -> dict[str, Any]:
@@ -562,8 +634,9 @@ def action_syslog(
     process: str | None = None,
     last: str = "30s",
     lines: int = 80,
+    duration: float = 3.0,
 ) -> dict[str, Any]:
-    """Read recent unified logs from a Simulator or physical iPhone."""
+    """Read recent unified logs from a Simulator or live-stream bounded logs from a physical iPhone."""
     eff_predicate = predicate
     if process:
         safe_proc = process.replace('"', '\\"')
@@ -587,14 +660,53 @@ def action_syslog(
     pmd3 = pymobiledevice3_cmd()
     if not pmd3:
         raise BackendError("`pymobiledevice3` is required to read physical device syslog.")
-    proc = run_cmd([*pmd3, "syslog", "collect", "--udid", device.udid], timeout=15.0)
-    raw_lines = (proc.stdout or proc.stderr).splitlines()
+
+    cmd = [*pmd3, "syslog", "live", "--no-color", "--udid", device.udid]
     if process:
-        raw_lines = [ln for ln in raw_lines if process.lower() in ln.lower()]
-    tail = raw_lines[-lines:] if lines > 0 else raw_lines
+        cmd.extend(["--process-name", process])
+    if predicate:
+        cmd.extend(["--match", predicate])
+
+    captured: list[str] = []
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    deadline = time.monotonic() + max(0.5, duration)
+    try:
+        assert proc.stdout is not None
+        while time.monotonic() < deadline:
+            remaining = max(0.05, deadline - time.monotonic())
+            ready, _, _ = select.select([proc.stdout], [], [], min(0.25, remaining))
+            if ready:
+                ln = proc.stdout.readline()
+                if not ln:
+                    break
+                captured.append(ln.rstrip("\r\n"))
+                if lines > 0 and len(captured) >= lines:
+                    break
+            elif proc.poll() is not None:
+                break
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    tail = captured[-lines:] if lines > 0 else captured
     return {
-        "ok": proc.returncode == 0,
+        "ok": True,
         "udid": device.udid,
+        "streamed_sec": round(duration, 1),
+        "process": process,
         "count": len(tail),
         "lines": tail,
     }

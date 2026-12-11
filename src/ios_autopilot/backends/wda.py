@@ -1,12 +1,20 @@
 """Tuned WebDriverAgent (WDA) HTTP backend for physical iPhones and simulators.
 
-Automatically applies the verified speed tuning on session creation:
+Automatically applies verified speed and stability safeguards:
   1. `/session/{id}/appium/settings`:
        - waitForIdleTimeout = 0
        - animationCoolOffTimeout = 0
        - snapshotMaxDepth = 50
-  2. Always fetches `/source?excluded_attributes=visible` (2x-4.3x faster on normal
-     app pages, and >50x faster on iOS SpringBoard).
+  2. Always fetches `/source?excluded_attributes=visible` with a shorter
+     single-attempt timeout (default 12s, no blind 60s retry on animated pages).
+  3. Quiescence anti-hang mode management: tracks `defaultActiveApplication`
+     (`"auto"` vs `"com.apple.springboard"`). On coordinate tap/swipe/type
+     timeouts (e.g. video playback or looping animations), automatically switches
+     to `"com.apple.springboard"` to bypass quiescence, and restores `"auto"`
+     before `get_tree()` or `open_app(url)`.
+  4. DVT screenshot fallback: if WDA `/screenshot` times out because WDA's main
+     thread is blocked by an animation page, automatically falls back to
+     `pymobiledevice3 developer dvt screenshot`.
 """
 
 from __future__ import annotations
@@ -14,14 +22,25 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
+import socket
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from ..device import pmd3_tunnel_args, pymobiledevice3_cmd, run_cmd
 from ..models import DeviceInfo, TreeSnapshot
 from ..ui_tree import parse_wda_xml
 from .base import BackendError, IOSBackend
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
 
 
 class WDABackend(IOSBackend):
@@ -30,7 +49,7 @@ class WDABackend(IOSBackend):
     name = "wda"
     tier = "L2"
 
-    def __init__(self, device: DeviceInfo, base_url: str = "http://127.0.0.1:8100", timeout: float = 30.0) -> None:
+    def __init__(self, device: DeviceInfo, base_url: str = "http://127.0.0.1:8100", timeout: float = 20.0) -> None:
         super().__init__(device)
         self.base_url = base_url.rstrip("/")
         parsed = urllib.parse.urlparse(self.base_url)
@@ -40,7 +59,9 @@ class WDABackend(IOSBackend):
         self._conn: http.client.HTTPConnection | None = None
         self._session_id: str | None = None
         self._tuned = False
+        self._active_app_mode: str = "auto"
         self._screen_size: tuple[int, int] | None = None
+        self.last_screenshot_via: str = "wda"
 
     def _get_conn(self) -> http.client.HTTPConnection:
         if self._conn is None:
@@ -61,17 +82,19 @@ class WDABackend(IOSBackend):
         path: str,
         body: dict[str, Any] | None = None,
         timeout: float | None = None,
+        retries: int = 2,
     ) -> dict[str, Any]:
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         headers = {"Accept": "application/json"}
         if payload is not None:
             headers["Content-Type"] = "application/json"
 
+        attempts = max(1, retries)
+        eff_timeout = timeout if timeout is not None else self._timeout
         last_exc: Exception | None = None
-        for attempt in range(2):
+        for attempt in range(attempts):
             conn = self._get_conn()
-            if timeout is not None:
-                conn.timeout = timeout
+            conn.timeout = eff_timeout
             try:
                 conn.request(method.upper(), path, body=payload, headers=headers)
                 resp = conn.getresponse()
@@ -82,28 +105,34 @@ class WDABackend(IOSBackend):
                     val = data.get("value") if isinstance(data, dict) else data
                     raise BackendError(f"WDA HTTP {status} on {method} {path}: {val}")
                 return data if isinstance(data, dict) else {"value": data}
+            except (TimeoutError, socket.timeout) as exc:
+                last_exc = exc
+                self._reset_conn()
+                if attempt + 1 < attempts:
+                    continue
+                raise TimeoutError(f"WDA timed out after {eff_timeout:.1f}s on {method} {path}") from exc
             except (http.client.HTTPException, OSError) as exc:
                 last_exc = exc
                 self._reset_conn()
-                if attempt == 0:
+                if attempt + 1 < attempts:
                     continue
             except json.JSONDecodeError as exc:
                 raise BackendError(f"WDA returned invalid JSON for {path}: {exc}") from exc
 
         raise BackendError(
             f"Cannot reach WebDriverAgent at {self.base_url}{path}: {last_exc}. "
-            "Start WDA on the iPhone and forward port 8100 with `pymobiledevice3 usbmux forward 8100 8100`."
+            "Start WDA with `iap wda start` (or forward port 8100 via `pymobiledevice3 usbmux forward 8100 8100`)."
         )
 
     def is_reachable(self, timeout: float = 1.5) -> bool:
         try:
-            self._request("GET", "/status", timeout=timeout)
+            self._request("GET", "/status", timeout=timeout, retries=1)
             return True
         except Exception:
             return False
 
     def ensure_reachable(self) -> dict[str, Any]:
-        return self._request("GET", "/status", timeout=3.0)
+        return self._request("GET", "/status", timeout=3.0, retries=1)
 
     def _ensure_session(self) -> str:
         if self._session_id:
@@ -135,11 +164,48 @@ class WDABackend(IOSBackend):
                         "snapshotMaxDepth": 50,
                     }
                 },
+                retries=1,
             )
             self._tuned = True
         except Exception:
-            # Older WDA builds may reject unknown keys; continue gracefully
             self._tuned = True
+
+    def _set_active_app_mode(self, mode: str) -> None:
+        """Toggle WDA `defaultActiveApplication` (`auto` vs `com.apple.springboard`)."""
+        if mode == self._active_app_mode:
+            return
+        sid = self._ensure_session()
+        try:
+            self._request(
+                "POST",
+                f"/session/{sid}/appium/settings",
+                body={"settings": {"defaultActiveApplication": mode}},
+                timeout=4.0,
+                retries=1,
+            )
+            self._active_app_mode = mode
+        except Exception:
+            pass
+
+    def _run_with_quiescence_fallback(
+        self,
+        action_name: str,
+        fn,
+    ) -> tuple[Any, bool]:
+        """Run a coordinate/keyboard WDA action; bypass quiescence via SpringBoard on hang."""
+        fast_input = os.environ.get("IAP_WDA_FAST_INPUT", "").strip() == "1"
+        if fast_input:
+            self._set_active_app_mode("com.apple.springboard")
+
+        try:
+            return fn(), self._active_app_mode == "com.apple.springboard"
+        except (TimeoutError, BackendError) as exc:
+            msg = str(exc).lower()
+            is_hang = isinstance(exc, TimeoutError) or "timed out" in msg or "quiesc" in msg
+            if is_hang and self._active_app_mode != "com.apple.springboard":
+                self._set_active_app_mode("com.apple.springboard")
+                return fn(), True
+            raise BackendError(f"WDA `{action_name}` failed: {exc}") from exc
 
     def get_screen_size(self) -> tuple[int, int]:
         if self._screen_size is not None:
@@ -161,9 +227,26 @@ class WDABackend(IOSBackend):
         max_elements: int = 120,
     ) -> TreeSnapshot:
         self._ensure_session()
+        # Always restore `auto` before fetching UI tree so we never capture SpringBoard by mistake
+        self._set_active_app_mode("auto")
+        tree_timeout = _env_float("IAP_WDA_TREE_TIMEOUT", 12.0)
         t0 = time.perf_counter()
-        # Critical optimization: skip expensive `visible` hit-testing on every node
-        res = self._request("GET", "/source?excluded_attributes=visible")
+        try:
+            # Single-attempt shorter timeout: never waste 60s retrying on an animated/video screen
+            res = self._request(
+                "GET",
+                "/source?excluded_attributes=visible",
+                timeout=tree_timeout,
+                retries=1,
+            )
+        except TimeoutError as exc:
+            raise BackendError(
+                f"WDA `GET /source` timed out after {tree_timeout:.0f}s — a video player, live feed, "
+                "or continuous animation may be blocking WDA's main thread. "
+                "Use `iap snap` (auto-falls back to DVT) + `iap click --xy` to navigate to a static screen, "
+                "or run `iap wda restart` to recover."
+            ) from exc
+
         elapsed_ms = (time.perf_counter() - t0) * 1000
         xml_text = str(res.get("value") or "")
         w, h = self._screen_size or (0, 0)
@@ -186,74 +269,110 @@ class WDABackend(IOSBackend):
 
     def tap(self, x: int, y: int) -> dict[str, Any]:
         sid = self._ensure_session()
+        input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
         t0 = time.perf_counter()
-        self._request(
-            "POST",
-            f"/session/{sid}/actions",
-            body={
-                "actions": [
-                    {
-                        "type": "pointer",
-                        "id": "finger1",
-                        "parameters": {"pointerType": "touch"},
-                        "actions": [
-                            {"type": "pointerMove", "duration": 0, "x": x, "y": y},
-                            {"type": "pointerDown", "button": 0},
-                            {"type": "pause", "duration": 40},
-                            {"type": "pointerUp", "button": 0},
-                        ],
-                    }
-                ]
-            },
-        )
-        return {
+
+        def _do() -> Any:
+            return self._request(
+                "POST",
+                f"/session/{sid}/actions",
+                body={
+                    "actions": [
+                        {
+                            "type": "pointer",
+                            "id": "finger1",
+                            "parameters": {"pointerType": "touch"},
+                            "actions": [
+                                {"type": "pointerMove", "duration": 0, "x": x, "y": y},
+                                {"type": "pointerDown", "button": 0},
+                                {"type": "pause", "duration": 40},
+                                {"type": "pointerUp", "button": 0},
+                            ],
+                        }
+                    ]
+                },
+                timeout=input_timeout,
+                retries=1,
+            )
+
+        _, bypassed = self._run_with_quiescence_fallback("tap", _do)
+        res: dict[str, Any] = {
             "ok": True,
             "x": x,
             "y": y,
             "backend": self.name,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if bypassed:
+            res["quiescence_bypass"] = True
+        return res
 
     def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         sid = self._ensure_session()
+        input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
         t0 = time.perf_counter()
-        if clear:
-            # Send a batch of backspaces if clearing focused field via WDA keys
-            self._request("POST", f"/session/{sid}/wda/keys", body={"value": ["\b"] * 40})
-        if text:
-            self._request("POST", f"/session/{sid}/wda/keys", body={"value": list(text)})
-        return {
+
+        def _do() -> Any:
+            if clear:
+                self._request(
+                    "POST",
+                    f"/session/{sid}/wda/keys",
+                    body={"value": ["\b"] * 40},
+                    timeout=input_timeout,
+                    retries=1,
+                )
+            if text:
+                self._request(
+                    "POST",
+                    f"/session/{sid}/wda/keys",
+                    body={"value": list(text)},
+                    timeout=input_timeout,
+                    retries=1,
+                )
+
+        _, bypassed = self._run_with_quiescence_fallback("type", _do)
+        res: dict[str, Any] = {
             "ok": True,
             "text": text,
             "cleared": clear,
             "backend": self.name,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if bypassed:
+            res["quiescence_bypass"] = True
+        return res
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_s: float = 0.35) -> dict[str, Any]:
         sid = self._ensure_session()
+        input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
         t0 = time.perf_counter()
         dur_ms = max(50, int(round(duration_s * 1000)))
-        self._request(
-            "POST",
-            f"/session/{sid}/actions",
-            body={
-                "actions": [
-                    {
-                        "type": "pointer",
-                        "id": "finger1",
-                        "parameters": {"pointerType": "touch"},
-                        "actions": [
-                            {"type": "pointerMove", "duration": 0, "x": x1, "y": y1},
-                            {"type": "pointerDown", "button": 0},
-                            {"type": "pointerMove", "duration": dur_ms, "x": x2, "y": y2},
-                            {"type": "pointerUp", "button": 0},
-                        ],
-                    }
-                ]
-            },
-        )
-        return {
+
+        def _do() -> Any:
+            return self._request(
+                "POST",
+                f"/session/{sid}/actions",
+                body={
+                    "actions": [
+                        {
+                            "type": "pointer",
+                            "id": "finger1",
+                            "parameters": {"pointerType": "touch"},
+                            "actions": [
+                                {"type": "pointerMove", "duration": 0, "x": x1, "y": y1},
+                                {"type": "pointerDown", "button": 0},
+                                {"type": "pointerMove", "duration": dur_ms, "x": x2, "y": y2},
+                                {"type": "pointerUp", "button": 0},
+                            ],
+                        }
+                    ]
+                },
+                timeout=input_timeout,
+                retries=1,
+            )
+
+        _, bypassed = self._run_with_quiescence_fallback("swipe", _do)
+        res: dict[str, Any] = {
             "ok": True,
             "from": [x1, y1],
             "to": [x2, y2],
@@ -261,6 +380,9 @@ class WDABackend(IOSBackend):
             "backend": self.name,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if bypassed:
+            res["quiescence_bypass"] = True
+        return res
 
     def press_key(self, key: str) -> dict[str, Any]:
         sid = self._ensure_session()
@@ -287,19 +409,48 @@ class WDABackend(IOSBackend):
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
-    def screenshot(self, out_path: str) -> str:
-        res = self._request("GET", "/screenshot")
-        b64 = str(res.get("value") or "")
-        if not b64:
-            raise BackendError("WDA `/screenshot` returned empty image data.")
+    def _dvt_screenshot_fallback(self, out_path: str) -> str | None:
+        if self.device.kind != "physical":
+            return None
+        pmd3 = pymobiledevice3_cmd()
+        if not pmd3:
+            return None
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(out_path).write_bytes(base64.b64decode(b64))
-        return out_path
+        proc = run_cmd(
+            [*pmd3, "developer", "dvt", "screenshot", *pmd3_tunnel_args(self.device.udid), out_path],
+            timeout=15.0,
+        )
+        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            self.last_screenshot_via = "dvt_fallback"
+            return out_path
+        return None
+
+    def screenshot(self, out_path: str) -> str:
+        shot_timeout = _env_float("IAP_WDA_SCREENSHOT_TIMEOUT", 8.0)
+        try:
+            res = self._request("GET", "/screenshot", timeout=shot_timeout, retries=1)
+            b64 = str(res.get("value") or "")
+            if not b64:
+                raise BackendError("WDA `/screenshot` returned empty image data.")
+            Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_path).write_bytes(base64.b64decode(b64))
+            self.last_screenshot_via = "wda"
+            return out_path
+        except (TimeoutError, BackendError) as exc:
+            # WDA main thread may be blocked by an animation page — bypass via DVT screenshot!
+            fallback = self._dvt_screenshot_fallback(out_path)
+            if fallback:
+                return fallback
+            raise BackendError(
+                f"WDA `/screenshot` failed ({exc}) and DVT fallback was unavailable."
+            ) from exc
 
     def open_app(self, target: str) -> dict[str, Any]:
         sid = self._ensure_session()
         t0 = time.perf_counter()
         if "://" in target:
+            # Restore `auto` so URL Schemes route cleanly instead of conflicting with SpringBoard mode
+            self._set_active_app_mode("auto")
             self._request("POST", f"/session/{sid}/url", body={"url": target})
             return {
                 "ok": True,
@@ -315,12 +466,25 @@ class WDABackend(IOSBackend):
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
+    def terminate_app(self, bundle_id: str) -> dict[str, Any]:
+        sid = self._ensure_session()
+        t0 = time.perf_counter()
+        res = self._request("POST", f"/session/{sid}/wda/apps/terminate", body={"bundleId": bundle_id})
+        return {
+            "ok": True,
+            "bundle_id": bundle_id,
+            "terminated": bool(res.get("value", True)),
+            "backend": self.name,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
     def get_state(self) -> dict[str, Any]:
         base = super().get_state()
+        base["wda_active_app_mode"] = self._active_app_mode
         try:
             sid = self._ensure_session()
-            app = self._request("GET", f"/session/{sid}/wda/activeAppInfo").get("value") or {}
-            locked = self._request("GET", f"/session/{sid}/wda/locked").get("value")
+            app = self._request("GET", f"/session/{sid}/wda/activeAppInfo", timeout=4.0, retries=1).get("value") or {}
+            locked = self._request("GET", f"/session/{sid}/wda/locked", timeout=4.0, retries=1).get("value")
             base["active_app"] = {
                 "bundle_id": app.get("bundleId", ""),
                 "name": app.get("name", ""),

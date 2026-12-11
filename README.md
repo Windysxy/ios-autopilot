@@ -165,12 +165,15 @@ iap bridge reset
 | `iap scroll-to --label "..." [--click]` | 边滚动边全量查树，到底自动停止，找到后可选直接点击 |
 | `iap wait --label "..." [--gone]` | 条件轮询等待元素出现或消失（支持 `--slow` / `--timeout-scale`，不会覆盖 `--index` 缓存） |
 | `iap snap [--som] [-o path.jpg]` | 截一张轻量 JPEG 图，加 `--som` 自动叠加 `#N` 编号框 |
-| `iap open <bundle_id_or_url>` | 启动指定 App 或打开 Deep Link |
-| `iap state` / `iap syslog [--process Name]` | 查看当前后端层级、前台 App、桥接状态和按进程过滤的系统日志 |
+| `iap open <bundle_id_or_url> [--cold]` | 启动指定 App（加 `--cold` 先强杀再冷启）或打开 Deep Link |
+| `iap terminate <bundle_id>` | 跨端统一强杀 App（模拟器走 `simctl`，真机走 WDA / `devicectl`） |
+| `iap wda start/status/restart/stop` | 托管真机 WDA 生命周期（自动清理残留进程 → `dvt xcuitest` 拉起 → `usbmux` 转发 8100） |
+| `iap crash ls/latest [--process Name]` | 查看真机崩溃报告，自动区分真实 App Crash 与系统 Jetsam OOM |
+| `iap state` / `iap syslog [--process Name]` | 查看后端层级、前台 App、桥接状态和系统日志（真机支持限时流式抓流） |
 | `iap bridge ping/state/route/reset/call` | 调用 App 内 `#if DEBUG` 本机 HTTP 调试口 |
 | `iap sim boot/shutdown/terminate/privacy/container` | 模拟器生命周期、权限一键授权和沙盒路径查询 |
 | `iap batch -c "..."` / `-f script.txt` | 单进程批量执行多条命令，支持分号、多行文本和 JSON 数组 |
-| `iap daemon start/status/restart/stop` | 后台常驻 Unix Socket 进程，复用 `axe serve`（自动防漂移轮转与 HID 瞬态重试）与 WDA 长连接 |
+| `iap daemon start/status/restart/reset/stop` | 后台常驻 Unix Socket 进程，复用 `axe serve`（自动防漂移轮转与 HID 瞬态重试）与 WDA 长连接 |
 
 ---
 

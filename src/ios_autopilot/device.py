@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -38,6 +40,39 @@ def pymobiledevice3_cmd() -> list[str] | None:
     if uvx:
         return [uvx, "pymobiledevice3"]
     return None
+
+
+def is_tunneld_running(port: int = 49151) -> bool:
+    """Return True if `pymobiledevice3 remote tunneld` is responding on localhost."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.6)
+    try:
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        resp.read()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def pmd3_tunnel_args(udid: str) -> list[str]:
+    """Return the best iOS 17+ tunnel flags for `pymobiledevice3 developer ...`.
+
+    Uses `--tunnel <udid>` when `tunneld` is active, otherwise falls back to
+    rootless `--userspace --udid <udid>`. Override with `IAP_PMD3_TUNNEL`
+    (`tunneld` | `userspace` | `native`).
+    """
+    override = os.environ.get("IAP_PMD3_TUNNEL", "").strip().lower()
+    if override == "tunneld":
+        return ["--tunnel", udid]
+    if override == "userspace":
+        return ["--userspace", "--udid", udid]
+    if override == "native":
+        return ["--native", "--udid", udid]
+    if is_tunneld_running():
+        return ["--tunnel", udid]
+    return ["--userspace", "--udid", udid]
 
 
 def run_cmd(
@@ -341,20 +376,115 @@ def sim_screenshot(udid: str, out_path: str) -> str:
 # Physical device helpers (devicectl / pymobiledevice3)
 # ---------------------------------------------------------------------------
 
+def classify_install_error(stderr: str) -> str:
+    """Summarize common iOS installation errors into a clear, actionable reason."""
+    low = (stderr or "").lower()
+    if "mismatchedapplicationidentifierentitlement" in low or "application-identifier" in low:
+        return (
+            "Signing team / bundle identifier mismatch (MismatchedApplicationIdentifierEntitlement): "
+            "an existing install on the device was signed by a different Apple Team; uninstall the existing app first."
+        )
+    if "device is locked" in low or "passcode" in low or "locked" in low:
+        return "Device is locked: unlock the iPhone screen and retry installation."
+    if "untrusted" in low or "developer app certificate" in low or "not been explicitly trusted" in low:
+        return (
+            "Untrusted developer certificate: on iPhone open Settings -> General -> VPN & Device Management "
+            "and trust your Apple ID certificate."
+        )
+    if "provisioning profile" in low or "code signature" in low or "codesign" in low:
+        return "Code signing / provisioning profile error: verify Xcode signing team and provisioning profile."
+    if "minimumosversion" in low or "incompatible" in low:
+        return "App is incompatible with this device's iOS version or architecture."
+    return ""
+
+
 def physical_install(udid: str, app_path: str) -> dict[str, Any]:
     path = os.path.expanduser(app_path)
     if not os.path.exists(path):
         raise DeviceError(f"App/IPA not found: {path}")
     xcrun = find_executable("xcrun")
+    devicectl_err = ""
     if xcrun:
         proc = run_cmd([xcrun, "devicectl", "device", "install", "app", "--device", udid, path], timeout=180.0)
         if proc.returncode == 0:
             return {"ok": True, "udid": udid, "installed": path, "via": "devicectl"}
+        devicectl_err = (proc.stderr or proc.stdout or "").strip()
+
+    pmd3 = pymobiledevice3_cmd()
+    pmd3_err = ""
+    if pmd3:
+        proc2 = run_cmd([*pmd3, "apps", "install", "--udid", udid, path], timeout=180.0)
+        if proc2.returncode == 0:
+            return {"ok": True, "udid": udid, "installed": path, "via": "pymobiledevice3"}
+        pmd3_err = (proc2.stderr or proc2.stdout or "").strip()
+
+    combined_raw = "\n".join(part for part in (devicectl_err, pmd3_err) if part)
+    diagnosis = classify_install_error(combined_raw)
+    lines = [f"Failed to install '{path}' on physical device {udid}."]
+    if diagnosis:
+        lines.append(f"Likely cause: {diagnosis}")
+    if devicectl_err:
+        lines.append(f"[devicectl]: {devicectl_err}")
+    if pmd3_err:
+        lines.append(f"[pymobiledevice3]: {pmd3_err}")
+    raise DeviceError("\n".join(lines))
+
+
+def physical_terminate(udid: str, bundle_id: str) -> dict[str, Any]:
+    """Terminate a running app on a physical device via devicectl or pymobiledevice3."""
+    xcrun = find_executable("xcrun")
+    if xcrun:
+        with tempfile.NamedTemporaryFile(prefix="iap-procs-", suffix=".json", delete=False) as tf:
+            tmp_path = tf.name
+        try:
+            proc = run_cmd(
+                [xcrun, "devicectl", "device", "info", "processes", "--device", udid, "--json-output", tmp_path],
+                timeout=20.0,
+            )
+            if proc.returncode == 0 and os.path.exists(tmp_path):
+                data = json.loads(Path(tmp_path).read_text(encoding="utf-8", errors="replace"))
+                procs = (data.get("result") or {}).get("runningProcesses") or []
+                tail = bundle_id.rsplit(".", 1)[-1].lower()
+                pids: list[int] = []
+                for p in procs:
+                    exe = str(p.get("executable") or "")
+                    pid = p.get("processIdentifier")
+                    if pid is None:
+                        continue
+                    if bundle_id.lower() in exe.lower() or f"/{tail}.app/" in exe.lower():
+                        pids.append(int(pid))
+                for pid in pids:
+                    run_cmd(
+                        [xcrun, "devicectl", "device", "process", "terminate", "--device", udid, "--pid", str(pid)],
+                        timeout=15.0,
+                    )
+                if pids:
+                    return {"ok": True, "udid": udid, "bundle_id": bundle_id, "terminated_pids": pids, "via": "devicectl"}
+        except (OSError, json.JSONDecodeError):
+            pass
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
     pmd3 = pymobiledevice3_cmd()
     if pmd3:
-        run_cmd([*pmd3, "apps", "install", "--udid", udid, path], timeout=180.0, check=True)
-        return {"ok": True, "udid": udid, "installed": path, "via": "pymobiledevice3"}
-    raise DeviceError("Unable to install app: neither `xcrun devicectl` nor `pymobiledevice3` succeeded.")
+        short_name = bundle_id.rsplit(".", 1)[-1]
+        proc2 = run_cmd(
+            [*pmd3, "developer", "dvt", "pkill", *pmd3_tunnel_args(udid), short_name],
+            timeout=20.0,
+        )
+        if proc2.returncode == 0:
+            return {"ok": True, "udid": udid, "bundle_id": bundle_id, "via": "pymobiledevice3"}
+
+    return {
+        "ok": True,
+        "udid": udid,
+        "bundle_id": bundle_id,
+        "terminated_pids": [],
+        "note": "Process not found running (already stopped).",
+    }
 
 
 def physical_launch(udid: str, bundle_id: str) -> dict[str, Any]:
@@ -366,7 +496,7 @@ def physical_launch(udid: str, bundle_id: str) -> dict[str, Any]:
     pmd3 = pymobiledevice3_cmd()
     if pmd3:
         proc = run_cmd(
-            [*pmd3, "developer", "dvt", "launch", "--tunnel", udid, bundle_id],
+            [*pmd3, "developer", "dvt", "launch", *pmd3_tunnel_args(udid), bundle_id],
             timeout=30.0,
         )
         if proc.returncode == 0:
@@ -375,6 +505,125 @@ def physical_launch(udid: str, bundle_id: str) -> dict[str, Any]:
         f"Could not launch '{bundle_id}' on physical device {udid}. "
         "Make sure the device is unlocked and Developer Mode is enabled."
     )
+
+
+def _classify_crash_filename(name: str) -> str:
+    low = name.lower()
+    if "jetsam" in low or "oom" in low or "exc_resource" in low:
+        return "jetsam_oom"
+    if low.endswith((".ips", ".crash", ".ips.synced")):
+        return "app_crash"
+    return "other"
+
+
+def crash_list(udid: str, limit: int = 20, process: str | None = None) -> list[dict[str, Any]]:
+    """List crash reports on a physical device via `pymobiledevice3 crash ls`."""
+    pmd3 = pymobiledevice3_cmd()
+    if not pmd3:
+        raise DeviceError("`pymobiledevice3` is required to inspect device crash reports.")
+    proc = run_cmd([*pmd3, "crash", "ls", "--udid", udid, "-d", "2"], timeout=25.0, check=True)
+    entries: list[dict[str, Any]] = []
+    for raw in proc.stdout.splitlines():
+        name = raw.strip()
+        if not name or name.endswith("/"):
+            continue
+        base = os.path.basename(name)
+        if not any(base.lower().endswith(ext) for ext in (".ips", ".crash", ".ips.synced")):
+            continue
+        if process and process.lower() not in base.lower():
+            continue
+        entries.append(
+            {
+                "path": name,
+                "name": base,
+                "kind": _classify_crash_filename(base),
+            }
+        )
+    # Filenames embed YYYY-MM-DD-HHMMSS timestamps; reverse sort surfaces newest first
+    entries.sort(key=lambda e: e["name"], reverse=True)
+    return entries[:limit] if limit > 0 else entries
+
+
+def crash_latest(udid: str, process: str | None = None, max_lines: int = 45) -> dict[str, Any]:
+    """Pull and summarize the latest crash / Jetsam report from a physical device."""
+    entries = crash_list(udid, limit=1, process=process)
+    if not entries:
+        return {"ok": True, "udid": udid, "found": False, "message": "No matching crash reports found."}
+
+    latest = entries[0]
+    pmd3 = pymobiledevice3_cmd()
+    assert pmd3 is not None
+    with tempfile.TemporaryDirectory(prefix="iap-crash-") as tmpdir:
+        proc = run_cmd(
+            [*pmd3, "crash", "pull", "--udid", udid, tmpdir, latest["path"]],
+            timeout=30.0,
+        )
+        pulled_files = sorted(Path(tmpdir).rglob("*"))
+        content = ""
+        for p in pulled_files:
+            if p.is_file():
+                content = p.read_text(encoding="utf-8", errors="replace")
+                break
+        if not content and proc.returncode != 0:
+            raise DeviceError(f"Failed to pull crash report '{latest['path']}': {(proc.stderr or proc.stdout).strip()}")
+
+    summary = _summarize_crash_content(latest["name"], latest["kind"], content, max_lines=max_lines)
+    return {
+        "ok": True,
+        "udid": udid,
+        "found": True,
+        "file": latest,
+        **summary,
+    }
+
+
+def _summarize_crash_content(name: str, kind: str, content: str, max_lines: int = 45) -> dict[str, Any]:
+    """Extract concise summary (crash vs Jetsam OOM, process, exception, top lines)."""
+    lines = content.splitlines()
+    detected_kind = kind
+    proc_name = ""
+    exception = ""
+
+    # Modern `.ips` files start with a 1-line JSON header followed by a JSON body
+    if lines and lines[0].lstrip().startswith("{"):
+        try:
+            header = json.loads(lines[0])
+            proc_name = str(header.get("app_name") or header.get("procName") or header.get("name") or "")
+            bug_type = str(header.get("bug_type") or "")
+            if bug_type == "298" or "jetsam" in str(header).lower():
+                detected_kind = "jetsam_oom"
+        except json.JSONDecodeError:
+            pass
+        if len(lines) > 1:
+            try:
+                body = json.loads("\n".join(lines[1:]))
+                exc = body.get("exception") or {}
+                if isinstance(exc, dict) and (exc.get("type") or exc.get("signal")):
+                    exception = f"{exc.get('type', '')} ({exc.get('signal', '')})".strip(" ()")
+                if not proc_name:
+                    proc_name = str(body.get("procName") or "")
+                if "largestProcess" in body:
+                    detected_kind = "jetsam_oom"
+                    exception = f"Jetsam OOM (largestProcess={body.get('largestProcess')})"
+            except json.JSONDecodeError:
+                pass
+
+    if not exception:
+        for ln in lines[:80]:
+            if any(k in ln for k in ("Exception Type:", "Termination Reason:", "Largest process:")):
+                exception = ln.strip()
+                if "jetsam" in ln.lower() or "largest process" in ln.lower():
+                    detected_kind = "jetsam_oom"
+                break
+
+    excerpt = lines[:max_lines]
+    return {
+        "kind": detected_kind,
+        "is_jetsam_oom": detected_kind == "jetsam_oom",
+        "process": proc_name,
+        "exception": exception,
+        "excerpt": "\n".join(excerpt),
+    }
 
 
 def reveal_developer_mode(udid: str) -> dict[str, Any]:

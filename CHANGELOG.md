@@ -2,6 +2,23 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- **Physical WDA lifecycle manager (`iap wda start / status / restart / stop`)**: Auto-discovers installed `WebDriverAgentRunner` `.xctrunner` bundles, cleans stale `WebDriverAgentRunner-Runner` processes, launches WDA via `pymobiledevice3 developer dvt xcuitest`, and manages `pymobiledevice3 usbmux forward` port forwarding.
+- **Cross-platform app lifecycle**: Added unified `iap terminate <bundle_id>` (Simulator + Physical) and `iap open --cold <bundle_id>` for clean cold launches.
+- **Physical crash & Jetsam OOM inspection (`iap crash ls / latest`)**: Wraps `pymobiledevice3 crash` and classifies real `app_crash` vs `jetsam_oom` reports with concise exception summaries.
+- **`iap daemon reset`** alias for `iap daemon restart`.
+
+### Fixed & Improved
+- **WDA quiescence anti-hang mode management (`backends/wda.py`)**: Tracks `defaultActiveApplication` (`auto` vs `com.apple.springboard`). Automatically switches to `com.apple.springboard` on coordinate/keyboard timeouts (e.g. video playback or looping animations, or proactively with `IAP_WDA_FAST_INPUT=1`) and restores `auto` before `get_tree()` and `open_app(url)`.
+- **WDA main-thread block protection & DVT screenshot fallback**: `get_tree()` now uses a shorter single-attempt timeout (`IAP_WDA_TREE_TIMEOUT=12s`, avoiding blind 60s retries); `WDABackend.screenshot()` automatically falls back to `pymobiledevice3 developer dvt screenshot` when WDA `/screenshot` times out.
+- **Physical `install` error attribution**: `physical_install()` now preserves `devicectl` stderr and diagnoses common causes (team signing mismatch `MismatchedApplicationIdentifierEntitlement`, locked device, untrusted developer cert) instead of swallowing them.
+- **Physical `syslog` live streaming**: Replaced `syslog collect` (`.logarchive`) with bounded live streaming via `pymobiledevice3 syslog live` (`--duration`, `--process`, `--lines`).
+- **Dynamic CoreDevice resolution & rootless tunnel fallback**: `CoreDeviceBackend` now infers real Retina logical dimensions instead of hardcoding `(414, 896)` and automatically falls back from `--tunnel` to rootless `--userspace --udid` when `tunneld` is not running.
+- **Element cache mode metadata**: Records `mode` (`interactive` / `full` / `top_window` / `som`) alongside `cached_at` for clearer `--index` diagnostics.
+- **Comprehensive `skills/ios-autopilot/SKILL.md` playbook upgrade**: Added multi-device `-u <UDID>` warnings, `tree -i` → `tree --max 300` → `snap --som` escalation chain, video/animation page rules, `UIModalPresentationCustom` `--gone` assertion rules, physical WDA cleanup checklist, `iap batch` guidance, 2-failure stop-loss rule, and common iOS pitfalls quick reference.
+
 ## [0.2.0] - 2026-12-11
 
 ### Fixed (P0 — Real-World UIKit & iOS 26 Simulator Reliability)

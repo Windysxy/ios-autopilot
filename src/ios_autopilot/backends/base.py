@@ -64,6 +64,10 @@ class IOSBackend(ABC):
     def open_app(self, target: str) -> dict[str, Any]:
         """Launch a bundle ID or open a URL/deep link."""
 
+    def terminate_app(self, bundle_id: str) -> dict[str, Any]:
+        """Terminate a running app by bundle ID."""
+        raise BackendError(f"`terminate_app` is not implemented for backend '{self.name}'.")
+
     def get_state(self) -> dict[str, Any]:
         """Return device/backend runtime state."""
         w, h = self.get_screen_size()

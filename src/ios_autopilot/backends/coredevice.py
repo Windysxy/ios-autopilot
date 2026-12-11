@@ -1,22 +1,61 @@
 """CoreDevice fallback backend (L3) via `pymobiledevice3` without WDA signing.
 
 Provides physical-device screenshots, coordinate tap/drag (IndigoHID), app
-launch, and basic accessibility text inspection without building or signing
-WebDriverAgent. Automatically emits clear guidance when an operation requires
-WDA (such as keyboard typing on iOS < 27 or rich interactive UI tree queries).
+launch/terminate, and basic accessibility text inspection without building or
+signing WebDriverAgent. Automatically selects `--tunnel` (when `tunneld` is
+running) or rootless `--userspace --udid` (when `tunneld` is absent), and
+infers real logical screen dimensions dynamically instead of hardcoding.
 """
 
 from __future__ import annotations
 
-import json
+import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from ..device import physical_launch, pymobiledevice3_cmd, run_cmd
-from ..models import Bounds, DeviceInfo, TreeSnapshot, UIElement
+from PIL import Image
+
+from ..device import (
+    physical_launch,
+    physical_terminate,
+    pmd3_tunnel_args,
+    pymobiledevice3_cmd,
+    run_cmd,
+)
+from ..models import DeviceInfo, TreeSnapshot, UIElement
 from .base import BackendError, IOSBackend
+
+# Common iOS pixel -> logical point resolutions for Retina 2x/3x displays
+_KNOWN_PIXEL_TO_POINTS: dict[tuple[int, int], tuple[int, int]] = {
+    (1170, 2532): (390, 844),   # iPhone 12/13/14
+    (1179, 2556): (393, 852),   # iPhone 14 Pro / 15 / 16
+    (1206, 2622): (402, 874),   # iPhone 16 Pro / 17 Pro / 18 Pro
+    (1284, 2778): (428, 926),   # iPhone 12/13 Pro Max / 14 Plus
+    (1290, 2796): (430, 932),   # iPhone 14/15 Pro Max / 15/16 Plus
+    (1320, 2868): (440, 956),   # iPhone 16/17/18 Pro Max
+    (1242, 2688): (414, 896),   # iPhone XS Max / 11 Pro Max
+    (1125, 2436): (375, 812),   # iPhone X / XS / 11 Pro
+    (1080, 2340): (360, 780),   # iPhone 12/13 mini
+    (828, 1792): (414, 896),    # iPhone XR / 11
+    (750, 1334): (375, 667),    # iPhone SE (2nd/3rd) / 8
+}
+
+
+def infer_logical_points(px_w: int, px_h: int) -> tuple[int, int]:
+    """Infer iOS logical point dimensions from raw screenshot pixel dimensions."""
+    if (px_w, px_h) in _KNOWN_PIXEL_TO_POINTS:
+        return _KNOWN_PIXEL_TO_POINTS[(px_w, px_h)]
+    if (px_h, px_w) in _KNOWN_PIXEL_TO_POINTS:
+        lw, lh = _KNOWN_PIXEL_TO_POINTS[(px_h, px_w)]
+        return (lh, lw)
+
+    short_side = min(px_w, px_h)
+    # Standard iPads are 2x; modern OLED iPhones (short side 1080..1350) are 3x
+    scale = 3 if 1080 <= short_side <= 1350 else 2
+    return (max(1, int(round(px_w / scale))), max(1, int(round(px_h / scale))))
 
 
 class CoreDeviceBackend(IOSBackend):
@@ -39,13 +78,30 @@ class CoreDeviceBackend(IOSBackend):
         return self._cmd
 
     def _tunnel_args(self) -> list[str]:
-        return ["--tunnel", self.device.udid]
+        return pmd3_tunnel_args(self.device.udid)
 
     def get_screen_size(self) -> tuple[int, int]:
         if self._screen_size is not None:
             return self._screen_size
-        # Fallback logical screen size if display info isn't queried yet
-        self._screen_size = (414, 896)
+
+        # Dynamically infer exact logical points from a fast DVT screenshot
+        if self._cmd:
+            with tempfile.NamedTemporaryFile(prefix="iap-dim-", suffix=".png", delete=False) as tf:
+                tmp_png = tf.name
+            try:
+                self.screenshot(tmp_png)
+                with Image.open(tmp_png) as img:
+                    self._screen_size = infer_logical_points(*img.size)
+                    return self._screen_size
+            except Exception:
+                pass
+            finally:
+                try:
+                    os.unlink(tmp_png)
+                except OSError:
+                    pass
+
+        self._screen_size = (390, 844)
         return self._screen_size
 
     def get_tree(
@@ -74,7 +130,7 @@ class CoreDeviceBackend(IOSBackend):
                 screen_height=h,
                 warnings=[
                     "coredevice_tree_limited: CoreDevice L3 cannot read the full interactive UI tree cleanly. "
-                    "Use `iap snap` for visual inspection, or start Tuned WDA (L2) for full accessibility trees."
+                    "Use `iap snap` for visual inspection, or start Tuned WDA (`iap wda start`) for full accessibility trees."
                 ],
                 elapsed_ms=elapsed_ms,
             )
@@ -82,7 +138,6 @@ class CoreDeviceBackend(IOSBackend):
         elements: list[UIElement] = []
         raw_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
         for ln in raw_lines:
-            # Parse simple "Caption: ..." or plain label output lines
             text = re.sub(r"^[-*\s]+", "", ln).strip()
             if not text:
                 continue
@@ -101,7 +156,7 @@ class CoreDeviceBackend(IOSBackend):
 
         warnings = [
             "coredevice_readonly_tree: CoreDevice L3 returns read-only accessibility labels without tap coordinates. "
-            "Use `iap click --xy X,Y` after `iap snap`, or start WDA (L2) for semantic clicking."
+            "Use `iap click --xy X,Y` after `iap snap`, or start WDA (`iap wda start`) for semantic clicking."
         ]
         return TreeSnapshot(
             udid=self.device.udid,
@@ -128,7 +183,7 @@ class CoreDeviceBackend(IOSBackend):
             err = (proc.stderr or proc.stdout).strip()
             raise BackendError(
                 f"CoreDevice HID tap failed: {err}. "
-                "Ensure a RemoteXPC tunnel is active (`sudo pymobiledevice3 remote start-tunnel`) or switch to WDA (L2)."
+                "Try `sudo pymobiledevice3 remote tunneld` or switch to WDA (`iap wda start`)."
             )
         return {
             "ok": True,
@@ -142,7 +197,7 @@ class CoreDeviceBackend(IOSBackend):
     def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         raise BackendError(
             "Text input is not supported in CoreDevice L3 on iOS < 27 (Apple's Universal HID keyboard service "
-            "requires iOS 27.0+). Start WebDriverAgent (L2) on the device to type text reliably."
+            "requires iOS 27.0+). Start WebDriverAgent (`iap wda start`) to type text reliably."
         )
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_s: float = 0.35) -> dict[str, Any]:
@@ -181,7 +236,7 @@ class CoreDeviceBackend(IOSBackend):
 
     def press_key(self, key: str) -> dict[str, Any]:
         raise BackendError(
-            f"Hardware key '{key}' is not supported in CoreDevice L3. Start WebDriverAgent (L2) for hardware button control."
+            f"Hardware key '{key}' is not supported in CoreDevice L3. Start WebDriverAgent (`iap wda start`) for hardware button control."
         )
 
     def screenshot(self, out_path: str) -> str:
@@ -203,8 +258,13 @@ class CoreDeviceBackend(IOSBackend):
         if "://" in target:
             raise BackendError(
                 "Opening URLs directly is not supported in CoreDevice L3. "
-                "Use WDA (L2) or the in-app `#if DEBUG` bridge (`iap bridge route`)."
+                "Use WDA (`iap wda start`) or the in-app `#if DEBUG` bridge (`iap bridge route`)."
             )
         res = physical_launch(self.device.udid, target)
+        res["backend"] = self.name
+        return res
+
+    def terminate_app(self, bundle_id: str) -> dict[str, Any]:
+        res = physical_terminate(self.device.udid, bundle_id)
         res["backend"] = self.name
         return res

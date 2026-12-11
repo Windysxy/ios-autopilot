@@ -15,6 +15,7 @@ from ..device import (
     sim_launch,
     sim_open_url,
     sim_screenshot,
+    sim_terminate,
 )
 from ..models import DeviceInfo, TreeSnapshot
 from ..ui_tree import parse_axe_json
@@ -420,6 +421,11 @@ class SimulatorBackend(IOSBackend):
             res["backend"] = self.name
             return res
         res = sim_launch(self.device.udid, target)
+        res["backend"] = self.name
+        return res
+
+    def terminate_app(self, bundle_id: str) -> dict[str, Any]:
+        res = sim_terminate(self.device.udid, bundle_id)
         res["backend"] = self.name
         return res
 
