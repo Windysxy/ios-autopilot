@@ -200,6 +200,17 @@ def start_daemon(
     raise RuntimeError(f"Daemon failed to start within 5s (socket={path}).")
 
 
+def restart_daemon(
+    socket_path: str | None = None,
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+) -> dict[str, Any]:
+    """Stop any running daemon (recycling cached `axe serve`/WDA sessions) and start a fresh one."""
+    stop_daemon(socket_path=socket_path)
+    res = start_daemon(socket_path=socket_path, idle_timeout=idle_timeout, foreground=False)
+    res["restarted"] = True
+    return res
+
+
 def _execute_cli_argv(
     argv: list[str],
     env_overrides: dict[str, str | None],

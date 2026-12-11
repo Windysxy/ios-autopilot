@@ -153,23 +153,24 @@ iap bridge reset
 
 | 命令 | 说明 |
 |---|---|
-| `iap doctor` | 只读体检：检查 Xcode、AXe、pymobiledevice3、模拟器、真机、WDA 和 Debug Bridge 状态 |
-| `iap devices [--all]` | 列出当前活跃（或全部）模拟器和真机 |
+| `iap doctor` | 只读体检：检查 Xcode、AXe、pymobiledevice3、`DevToolsSecurity`、`tunneld`、模拟器、真机、WDA 和 Debug Bridge 状态 |
+| `iap devices [--all]` | 列出当前活跃（或全部）模拟器和真机，并标注自动选中的 `(default)` 设备 |
+| `iap apps [--filter ...]` | 列出模拟器或真机上已安装 App 的 Bundle ID、名称与版本（支持 `--user-only`） |
 | `iap prep` | 物理机显示开发者模式开关并挂载 DDI；模拟器自动开机 |
-| `iap tree [-i]` | 拉取并裁剪当前页面控件树，过滤屏幕外和 SwiftUI 负坐标幽灵节点 |
-| `iap observe` | 拉取控件树；若检测到语义盲区或降级模式，自动补拍一张轻量 SoM 截图 |
-| `iap click --index/--label/--id/--xy` | 按编号、文案、identifier 或逻辑坐标点击（支持 `--wait`） |
-| `iap type "文字" [--clear]` | 输入英文或中文（模拟器非 ASCII 自动走剪贴板粘贴，真机走 WDA `/wda/keys`） |
+| `iap tree [-i] [--top-window]` | 拉取并裁剪当前页面控件树，过滤纯布局容器、隐藏/屏幕外和 SwiftUI 负坐标幽灵节点 |
+| `iap observe [-i]` | 拉取控件树；自定义 UIKit 列表若 `-i` 返回 0 个交互角色则自动回退文本树，真正盲区才补轻量 SoM 截图 |
+| `iap click --index/--label/--id/--xy` | 全量树匹配（不受 120 显示上限截断），支持 `--top-window`、`--wait`、多命中提示与缓存过期告警 |
+| `iap type "文字" [--clear]` | 输入英文或中文（模拟器非 ASCII 粘贴后自动校验是否生效，失败会明确告警而非静默成功） |
 | `iap swipe up/down/left/right` | 滑动屏幕，也支持 `--from X,Y --to X,Y` |
-| `iap scroll-to --label "..." [--click]` | 边滚动边查树，到底自动停止，找到后可选直接点击 |
-| `iap wait --label "..." [--gone]` | 条件轮询等待元素出现或消失（支持 `--slow` / `--timeout-scale`） |
-| `iap snap [--som]` | 截一张轻量 JPEG 图，加 `--som` 自动叠加 `#N` 编号框 |
+| `iap scroll-to --label "..." [--click]` | 边滚动边全量查树，到底自动停止，找到后可选直接点击 |
+| `iap wait --label "..." [--gone]` | 条件轮询等待元素出现或消失（支持 `--slow` / `--timeout-scale`，不会覆盖 `--index` 缓存） |
+| `iap snap [--som] [-o path.jpg]` | 截一张轻量 JPEG 图，加 `--som` 自动叠加 `#N` 编号框 |
 | `iap open <bundle_id_or_url>` | 启动指定 App 或打开 Deep Link |
-| `iap state` / `iap syslog` | 查看当前后端层级、前台 App、桥接状态和最近系统日志 |
+| `iap state` / `iap syslog [--process Name]` | 查看当前后端层级、前台 App、桥接状态和按进程过滤的系统日志 |
 | `iap bridge ping/state/route/reset/call` | 调用 App 内 `#if DEBUG` 本机 HTTP 调试口 |
 | `iap sim boot/shutdown/terminate/privacy/container` | 模拟器生命周期、权限一键授权和沙盒路径查询 |
 | `iap batch -c "..."` / `-f script.txt` | 单进程批量执行多条命令，支持分号、多行文本和 JSON 数组 |
-| `iap daemon start/status/stop` | 后台常驻 Unix Socket 进程，复用 `axe serve` 与 WDA 长连接 |
+| `iap daemon start/status/restart/stop` | 后台常驻 Unix Socket 进程，复用 `axe serve`（自动防漂移轮转与 HID 瞬态重试）与 WDA 长连接 |
 
 ---
 

@@ -34,6 +34,8 @@ class IOSBackend(ABC):
         self,
         interactive_only: bool = False,
         include_offscreen: bool = False,
+        include_containers: bool = False,
+        top_window: bool = False,
         max_elements: int = 120,
     ) -> TreeSnapshot:
         """Capture and prune the UI accessibility tree."""
@@ -43,7 +45,7 @@ class IOSBackend(ABC):
         """Tap a coordinate in logical points."""
 
     @abstractmethod
-    def type_text(self, text: str, clear: bool = False) -> dict[str, Any]:
+    def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         """Type text into the currently focused field."""
 
     @abstractmethod

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from typing import Any
 
 import click
 
 from . import __version__
 from .actions import (
+    action_apps,
     action_click,
     action_install,
     action_key,
@@ -28,7 +28,7 @@ from .actions import (
 from .backends import BackendError
 from .batch import parse_batch_steps, run_batch
 from .bridge import BridgeClient, BridgeError
-from .daemon import DEFAULT_IDLE_TIMEOUT, daemon_status, start_daemon, stop_daemon
+from .daemon import DEFAULT_IDLE_TIMEOUT, daemon_status, restart_daemon, start_daemon, stop_daemon
 from .device import (
     DeviceError,
     list_devices,
@@ -147,16 +147,53 @@ def cmd_doctor(ctx: click.Context) -> None:
 def cmd_devices(ctx: click.Context, include_shutdown: bool) -> None:
     """List booted iOS Simulators and connected physical iPhones."""
     devs = list_devices(include_shutdown=include_shutdown)
-    payload = {"ok": True, "count": len(devs), "devices": [d.to_dict() for d in devs]}
+    default_udid: str | None = None
+    try:
+        default_udid = resolve_device(ctx.obj.get("udid")).udid
+    except DeviceError:
+        pass
+
+    dev_dicts: list[dict[str, Any]] = []
+    for d in devs:
+        item = d.to_dict()
+        item["default"] = bool(default_udid and d.udid == default_udid)
+        dev_dicts.append(item)
+
+    payload = {"ok": True, "count": len(devs), "default_udid": default_udid, "devices": dev_dicts}
     if not devs:
         text = "No active iOS simulators or physical devices found. Try `iap devices --all` or `iap sim boot`."
     else:
-        lines = [
-            f"{d.udid}  [{d.kind:9s} | {d.state:9s}]  {d.name} ({d.os_version or d.model})"
-            for d in devs
-        ]
+        lines = []
+        for d in devs:
+            tag = "  (default)" if default_udid and d.udid == default_udid else ""
+            lines.append(
+                f"{d.udid}  [{d.kind:9s} | {d.state:9s}]  {d.name} ({d.os_version or d.model}){tag}"
+            )
         text = "\n".join(lines)
     _emit(ctx, payload, text)
+
+
+@cli.command("apps")
+@click.option("--filter", "filter_text", default=None, help="Filter apps by bundle ID or display name.")
+@click.option("--user-only", is_flag=True, help="Exclude built-in Apple system apps.")
+@click.pass_context
+def cmd_apps(ctx: click.Context, filter_text: str | None, user_only: bool) -> None:
+    """List installed apps (bundle ID, display name, version) on the target device."""
+    try:
+        res = action_apps(_device(ctx), filter_text=filter_text, user_only=user_only)
+        apps = res["apps"]
+        if not apps:
+            text = f"No matching apps found on {res['device']}."
+        else:
+            lines = [f"# {len(apps)} apps on {res['device']} ({res['kind']})"]
+            for a in apps:
+                ver = f" v{a['version']}" if a["version"] else ""
+                name = f"  {a['name']}" if a["name"] else ""
+                lines.append(f"[{a['type']:6s}] {a['bundle_id']}{name}{ver}")
+            text = "\n".join(lines)
+        _emit(ctx, res, text)
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
 
 
 @cli.command("prep")
@@ -195,10 +232,19 @@ def cmd_prep(ctx: click.Context, reveal_dev_mode: bool, mount_ddi_flag: bool) ->
 
 @cli.command("tree")
 @click.option("-i", "--interactive-only", is_flag=True, help="Only list interactive elements.")
-@click.option("--include-offscreen", is_flag=True, help="Do not filter off-screen or SwiftUI ghost nodes.")
-@click.option("--max", "max_elements", type=int, default=120, help="Maximum elements to output.")
+@click.option("--include-offscreen", is_flag=True, help="Do not filter off-screen, hidden, or SwiftUI ghost nodes.")
+@click.option("--include-containers", is_flag=True, help="Keep pure layout container Group/Other nodes with IDs.")
+@click.option("--top-window", is_flag=True, help="Focus only on the topmost non-empty Window (Modal/Sheet/Alert).")
+@click.option("--max", "max_elements", type=int, default=120, help="Maximum elements to display (0 = unlimited).")
 @click.pass_context
-def cmd_tree(ctx: click.Context, interactive_only: bool, include_offscreen: bool, max_elements: int) -> None:
+def cmd_tree(
+    ctx: click.Context,
+    interactive_only: bool,
+    include_offscreen: bool,
+    include_containers: bool,
+    top_window: bool,
+    max_elements: int,
+) -> None:
     """Dump the pruned, indexed iOS accessibility UI tree."""
     try:
         res = action_tree(
@@ -207,6 +253,8 @@ def cmd_tree(ctx: click.Context, interactive_only: bool, include_offscreen: bool
             wda_url=ctx.obj["wda_url"],
             interactive_only=interactive_only,
             include_offscreen=include_offscreen,
+            include_containers=include_containers,
+            top_window=top_window,
             max_elements=max_elements,
         )
         text = res["text"]
@@ -218,11 +266,20 @@ def cmd_tree(ctx: click.Context, interactive_only: bool, include_offscreen: bool
 
 
 @cli.command("observe")
-@click.option("-i", "--interactive-only", is_flag=True, help="Only list interactive elements.")
-@click.option("--max", "max_elements", type=int, default=120, help="Maximum elements to output.")
+@click.option("-i", "--interactive-only", is_flag=True, help="Only list interactive elements (auto-falls back if 0 roles).")
+@click.option("--include-containers", is_flag=True, help="Keep pure layout container Group/Other nodes with IDs.")
+@click.option("--top-window", is_flag=True, help="Focus only on the topmost non-empty Window (Modal/Sheet/Alert).")
+@click.option("--max", "max_elements", type=int, default=120, help="Maximum elements to display (0 = unlimited).")
 @click.option("--force-snap", is_flag=True, help="Always attach a lightweight SoM screenshot.")
 @click.pass_context
-def cmd_observe(ctx: click.Context, interactive_only: bool, max_elements: int, force_snap: bool) -> None:
+def cmd_observe(
+    ctx: click.Context,
+    interactive_only: bool,
+    include_containers: bool,
+    top_window: bool,
+    max_elements: int,
+    force_snap: bool,
+) -> None:
     """Capture UI tree and auto-attach a SoM screenshot when blind spots are detected."""
     try:
         res = action_observe(
@@ -230,16 +287,23 @@ def cmd_observe(ctx: click.Context, interactive_only: bool, max_elements: int, f
             backend_pref=ctx.obj["backend"],
             wda_url=ctx.obj["wda_url"],
             interactive_only=interactive_only,
+            include_containers=include_containers,
+            top_window=top_window,
             max_elements=max_elements,
             force_snap=force_snap,
         )
         lines = []
         if res.get("fallback_reason"):
             lines.append(f"[Fallback {res.get('tier', '')}] {res['fallback_reason']}")
+        if res.get("auto_fallback_note"):
+            lines.append(f"[Note] {res['auto_fallback_note']}")
         lines.append(res["tree"]["text"])
         if res.get("screenshot"):
             sc = res["screenshot"]
-            lines.append(f"\n# Attached Screenshot ({'SoM' if sc.get('som') else 'JPEG'}): {sc['path']} ({sc['width']}x{sc['height']}, {sc['bytes']} bytes)")
+            lines.append(
+                f"\n# Attached Screenshot ({'SoM' if sc.get('som') else 'JPEG'}): "
+                f"{sc['path']} ({sc['width']}x{sc['height']}, {sc['bytes']} bytes)"
+            )
         _emit(ctx, res, "\n".join(lines))
     except (DeviceError, BackendError) as exc:
         _fail(ctx, exc)
@@ -253,6 +317,7 @@ def cmd_observe(ctx: click.Context, interactive_only: bool, max_elements: int, f
 @click.option("--exact", is_flag=True, help="Require exact match for --label/--id.")
 @click.option("--instance", type=int, default=0, help="Pick the Nth match (0-indexed).")
 @click.option("--clickable", is_flag=True, help="Only match interactive elements.")
+@click.option("--top-window", is_flag=True, help="Restrict matching to the topmost Window (Modal/Sheet/Alert).")
 @click.option("--wait", "wait_timeout", type=float, default=0.0, help="Wait up to N seconds for the element to appear.")
 @click.pass_context
 def cmd_click(
@@ -264,6 +329,7 @@ def cmd_click(
     exact: bool,
     instance: int,
     clickable: bool,
+    top_window: bool,
     wait_timeout: float,
 ) -> None:
     """Tap a UI element by cached index, semantic label/id, or logical coordinates."""
@@ -279,12 +345,28 @@ def cmd_click(
             exact=exact,
             instance=instance,
             clickable_only=clickable,
+            top_window=top_window,
             wait_timeout=wait_timeout,
             timeout_scale=ctx.obj["timeout_scale"],
         )
         tgt = res.get("target") or {}
-        desc = tgt.get("label") or tgt.get("identifier") or f"({res['x']},{res['y']})"
-        _emit(ctx, res, f"Clicked {desc} @({res['x']},{res['y']}) [{res['backend']}, {res['elapsed_ms']}ms]")
+        if res.get("from_cache_index") is not None:
+            role = tgt.get("role") or "Element"
+            lbl = tgt.get("label") or tgt.get("identifier") or ""
+            desc = f"[{res['from_cache_index']}] {role}" + (f" '{lbl}'" if lbl else "")
+        else:
+            role = tgt.get("role") or ""
+            lbl = tgt.get("label") or tgt.get("identifier") or f"({res['x']},{res['y']})"
+            desc = f"{role} '{lbl}'".strip() if role else lbl
+
+        extras = [res["backend"], f"{res['elapsed_ms']}ms"]
+        match_count = res.get("match_count", 1)
+        if match_count and match_count > 1:
+            extras.append(f"matched {match_count} (picked #{res.get('picked_instance', 0)})")
+        msg = f"Clicked {desc} @({res['x']},{res['y']}) [{', '.join(extras)}]"
+        if res.get("warning"):
+            msg += f"\nWarning: {res['warning']}"
+        _emit(ctx, res, msg)
     except (DeviceError, BackendError, ValueError) as exc:
         _fail(ctx, exc)
 
@@ -295,6 +377,7 @@ def cmd_click(
 @click.option("--label", "--text", "label", default=None, help="Focus element matching label before typing.")
 @click.option("--id", "identifier", default=None, help="Focus element matching accessibilityIdentifier before typing.")
 @click.option("--clear", is_flag=True, help="Clear existing text before typing.")
+@click.option("--no-verify", is_flag=True, help="Skip post-paste verification for non-ASCII Simulator input.")
 @click.pass_context
 def cmd_type(
     ctx: click.Context,
@@ -303,6 +386,7 @@ def cmd_type(
     label: str | None,
     identifier: str | None,
     clear: bool,
+    no_verify: bool,
 ) -> None:
     """Type ASCII or Unicode/Chinese text into a text field."""
     try:
@@ -315,8 +399,18 @@ def cmd_type(
             label=label,
             identifier=identifier,
             clear=clear,
+            verify=not no_verify,
         )
-        _emit(ctx, res, f"Typed {len(content)} chars [{res['backend']}, {res['elapsed_ms']}ms]")
+        method = f", {res['method']}" if res.get("method") else ""
+        ver = ""
+        if res.get("verified") is True:
+            ver = ", verified"
+        elif res.get("verified") is False:
+            ver = ", UNVERIFIED"
+        msg = f"Typed {len(content)} chars [{res['backend']}{method}{ver}, {res['elapsed_ms']}ms]"
+        if res.get("warning"):
+            msg += f"\nWarning: {res['warning']}"
+        _emit(ctx, res, msg)
     except (DeviceError, BackendError, ValueError) as exc:
         _fail(ctx, exc)
 
@@ -471,7 +565,7 @@ def cmd_wait(
 
 @cli.command("snap")
 @click.option("--som", is_flag=True, help="Overlay numbered #N Set-of-Mark bounding boxes.")
-@click.option("--out", "out_path", default=None, help="Destination JPEG path.")
+@click.option("-o", "--out", "out_path", default=None, help="Destination JPEG path.")
 @click.option("--max-width", type=int, default=1080, help="Maximum output image width in pixels.")
 @click.option("--quality", type=int, default=72, help="JPEG compression quality (1-95).")
 @click.pass_context
@@ -528,14 +622,15 @@ def cmd_state(ctx: click.Context) -> None:
 
 
 @cli.command("syslog")
+@click.option("--process", default=None, help="Filter logs by process name (shorthand for process == \"...\").")
 @click.option("--predicate", default=None, help="macOS/iOS unified log predicate (Simulator).")
 @click.option("--last", default="30s", help="Lookback window (e.g. 30s, 2m).")
 @click.option("--lines", type=int, default=80, help="Maximum trailing lines to print.")
 @click.pass_context
-def cmd_syslog(ctx: click.Context, predicate: str | None, last: str, lines: int) -> None:
+def cmd_syslog(ctx: click.Context, process: str | None, predicate: str | None, last: str, lines: int) -> None:
     """Show recent iOS unified log output."""
     try:
-        res = action_syslog(_device(ctx), predicate=predicate, last=last, lines=lines)
+        res = action_syslog(_device(ctx), predicate=predicate, process=process, last=last, lines=lines)
         _emit(ctx, res, "\n".join(res.get("lines") or []))
     except (DeviceError, BackendError) as exc:
         _fail(ctx, exc)
@@ -771,6 +866,18 @@ def cmd_daemon_status(ctx: click.Context) -> None:
     else:
         msg = f"Daemon not running (socket={res['socket']})"
     _emit(ctx, res, msg)
+
+
+@grp_daemon.command("restart")
+@click.option("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT, help="Idle auto-exit timeout in seconds.")
+@click.pass_context
+def cmd_daemon_restart(ctx: click.Context, idle_timeout: int) -> None:
+    """Restart the local daemon to reset cached `axe serve` / WDA sessions."""
+    try:
+        res = restart_daemon(idle_timeout=idle_timeout)
+        _emit(ctx, res, f"Daemon restarted (pid={res.get('pid')}, socket={res['socket']})")
+    except Exception as exc:
+        _fail(ctx, exc)
 
 
 @grp_daemon.command("stop")

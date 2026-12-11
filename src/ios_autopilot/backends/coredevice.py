@@ -52,6 +52,8 @@ class CoreDeviceBackend(IOSBackend):
         self,
         interactive_only: bool = False,
         include_offscreen: bool = False,
+        include_containers: bool = False,
+        top_window: bool = False,
         max_elements: int = 120,
     ) -> TreeSnapshot:
         """Read basic accessibility labels via axAuditDaemon (read-only fallback)."""
@@ -137,7 +139,7 @@ class CoreDeviceBackend(IOSBackend):
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
-    def type_text(self, text: str, clear: bool = False) -> dict[str, Any]:
+    def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         raise BackendError(
             "Text input is not supported in CoreDevice L3 on iOS < 27 (Apple's Universal HID keyboard service "
             "requires iOS 27.0+). Start WebDriverAgent (L2) on the device to type text reliably."

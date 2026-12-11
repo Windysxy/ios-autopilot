@@ -40,10 +40,15 @@ _FLAG_ALIASES = {
     "to_xy": "--to",
     "duration_ms": "--duration-ms",
     "include_offscreen": "--include-offscreen",
+    "include_containers": "--include-containers",
+    "top_window": "--top-window",
     "force_snap": "--force-snap",
     "max_swipes": "--max-swipes",
     "output_path": "--out",
     "max_width": "--max-width",
+    "no_verify": "--no-verify",
+    "process": "--process",
+    "user_only": "--user-only",
 }
 
 

@@ -2,6 +2,27 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.2.0] - 2026-12-11
+
+### Fixed (P0 — Real-World UIKit & iOS 26 Simulator Reliability)
+- **Eliminated 120-element truncation in `click`, `scroll-to`, and `wait`**: Internal tree lookups now scan with `max_elements=0` so bottom TabBars and sheets in large UIKit apps are never silently missed; `iap tree` now explicitly reports `truncated: showing N of M` when truncated.
+- **Pruned pure-layout container noise**: Filtered out non-interactive `Group`/`Other` wrapper nodes that only carry auto-generated `AXUniqueId` and have children (override with `--include-containers`).
+- **Avoided false `opaque_ui_surface` on `tree -i` / `observe -i`**: When `-i` finds 0 interactive roles on custom UIKit lists/sheets that still expose visible `StaticText` nodes, `tree -i` now emits `no_interactive_roles` instead of `opaque_ui_surface`, and `observe -i` automatically falls back to the compact text tree instead of taking an unnecessary screenshot.
+- **Verified non-ASCII Simulator paste (`simctl pbcopy` + Cmd+V)**: `iap type` now verifies post-paste field state by default (with an `axe clipboard` fallback and clear hardware-keyboard warning instead of silent success; disable with `--no-verify`).
+
+### Improved (P1 — Long-Session Stability, Multi-Window & Cache Isolation)
+- **`axe serve` session resilience**: Added automatic 1-time retry + process recycle on transient `DTUHID initial guest barrier timed out` errors, proactive `axe serve` rotation on sustained HID calls (`IAP_AXE_ROTATE_CALLS=15`) or latency drift (`IAP_AXE_SLOW_MS=2200`), and a new `iap daemon restart` subcommand.
+- **Multi-window / Modal occlusion awareness**: Added `window_index` tracking, `--top-window` filtering for `tree`/`observe`/`click`, explicit hidden/alpha=0 node filtering, frontmost-window match prioritization, and `matched N (picked #k)` output when multiple controls match.
+- **Isolated `--index` element cache**: `click --label/--id`, `scroll-to`, and `wait` no longer overwrite the user's explicit `tree`/`observe` index cache; `click --index` echoes the resolved `role + label` and warns when the cache is older than 30s (`IAP_CACHE_STALE_SEC`).
+
+### Added (P2 — Physical Preflight Diagnostics & CLI Ergonomics)
+- **Enhanced physical `iap doctor` checks**: Added read-only `DevToolsSecurity -status` and `pymobiledevice3 remote tunneld` (`127.0.0.1:49151`) probes with explicit `Enable UI Automation` and `tunneld` remediation hints; documented WDA Wildcard Provisioning Profile target-only signing in `skills/ios-autopilot/SKILL.md`.
+- **CLI quality-of-life upgrades**:
+  - `iap apps [--filter ...] [--user-only]` unifying `simctl listapps` and `devicectl device info apps`.
+  - `iap snap -o / --out` short flag alias.
+  - `iap syslog --process <Name>` predicate shorthand.
+  - `iap devices` now annotates the auto-selected `(default)` target.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

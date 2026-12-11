@@ -156,6 +156,8 @@ class WDABackend(IOSBackend):
         self,
         interactive_only: bool = False,
         include_offscreen: bool = False,
+        include_containers: bool = False,
+        top_window: bool = False,
         max_elements: int = 120,
     ) -> TreeSnapshot:
         self._ensure_session()
@@ -172,6 +174,8 @@ class WDABackend(IOSBackend):
             screen_height=h,
             interactive_only=interactive_only,
             include_offscreen=include_offscreen,
+            include_containers=include_containers,
+            top_window=top_window,
             max_elements=max_elements,
             backend="wda(tuned)",
             elapsed_ms=elapsed_ms,
@@ -210,7 +214,7 @@ class WDABackend(IOSBackend):
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
-    def type_text(self, text: str, clear: bool = False) -> dict[str, Any]:
+    def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         sid = self._ensure_session()
         t0 = time.perf_counter()
         if clear:

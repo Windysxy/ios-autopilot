@@ -8,9 +8,9 @@ Supports both:
 from __future__ import annotations
 
 import json
-import os
 import re
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -40,11 +40,14 @@ INTERACTIVE_ROLES = {
     "DisclosureTriangle",
 }
 
-OPAQUE_CONTAINER_ROLES = {
-    "WebView",
-    "Map",
+CONTAINER_ROLES = {
+    "Group",
+    "ScrollArea",
+    "ScrollView",
     "Other",
-    "Canvas",
+    "Table",
+    "CollectionView",
+    "LayoutArea",
 }
 
 _ROLE_PREFIX = "XCUIElementType"
@@ -62,6 +65,15 @@ def _normalize_role(raw_role: str) -> str:
 def _to_int(val: Any, default: int = 0) -> int:
     try:
         return int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
     except (TypeError, ValueError):
         return default
 
@@ -86,7 +98,6 @@ def _is_offscreen_or_ghost(bounds: Bounds, screen_w: int, screen_h: int) -> tupl
     """
     if bounds.width <= 0 or bounds.height <= 0:
         return True, False
-    # Negative X is the classic SwiftUI NavigationStack pushed-back view artifact
     if bounds.x < -2:
         return True, True
     if screen_w > 0 and bounds.x >= screen_w:
@@ -96,6 +107,21 @@ def _is_offscreen_or_ghost(bounds: Bounds, screen_w: int, screen_h: int) -> tupl
     if screen_h > 0 and bounds.y >= screen_h:
         return True, False
     return False, False
+
+
+def _is_pure_layout_container(
+    role: str,
+    label: str,
+    value: str,
+    interactive: bool,
+    has_children: bool,
+) -> bool:
+    """Detect layout wrapper nodes (e.g. UIKit Group with auto-generated AXUniqueId only)."""
+    if interactive:
+        return False
+    if label or value:
+        return False
+    return role in CONTAINER_ROLES and has_children
 
 
 def _is_interesting(role: str, label: str, identifier: str, value: str, interactive: bool) -> bool:
@@ -108,14 +134,48 @@ def _is_interesting(role: str, label: str, identifier: str, value: str, interact
     return False
 
 
-def _detect_blind_spots(elements: list[UIElement], raw_nodes: int, screen_w: int, screen_h: int) -> list[str]:
+def _node_visible_flag(attrs: dict[str, Any]) -> bool:
+    """Return False if a node explicitly advertises hidden/invisible/alpha=0 metadata."""
+    if "visible" in attrs and not _to_bool(attrs.get("visible"), True):
+        return False
+    if "isHidden" in attrs and _to_bool(attrs.get("isHidden"), False):
+        return False
+    if "hidden" in attrs and _to_bool(attrs.get("hidden"), False):
+        return False
+    for key in ("alpha", "opacity"):
+        if key in attrs:
+            val = _to_float(attrs.get(key))
+            if val is not None and val <= 0.01:
+                return False
+    return True
+
+
+def _detect_blind_spots(
+    elements: list[UIElement],
+    raw_nodes: int,
+    screen_w: int,
+    screen_h: int,
+    interactive_only: bool = False,
+    visible_static_text_count: int = 0,
+) -> list[str]:
     warnings: list[str] = []
     if len(elements) == 0:
-        warnings.append("opaque_ui_surface: accessibility tree returned 0 visible elements; use `iap snap --som`.")
+        if interactive_only and visible_static_text_count > 0:
+            warnings.append(
+                f"no_interactive_roles: {visible_static_text_count} visible StaticText nodes found; "
+                "retry without -i (common in custom UIKit cells/sheets without .button trait)."
+            )
+        else:
+            warnings.append("opaque_ui_surface: accessibility tree returned 0 visible elements; use `iap snap --som`.")
         return warnings
-    if len(elements) <= 2 and raw_nodes <= 6:
-        warnings.append("opaque_ui_surface: very few semantic elements found (possible game/WebView/canvas); consider `iap observe` or `iap snap --som`.")
+
+    if len(elements) <= 2 and raw_nodes <= 6 and not (interactive_only and visible_static_text_count >= 3):
+        warnings.append(
+            "opaque_ui_surface: very few semantic elements found (possible game/WebView/canvas); "
+            "consider `iap observe` or `iap snap --som`."
+        )
         return warnings
+
     if screen_w > 0 and screen_h > 0:
         screen_area = screen_w * screen_h
         large_opaque = [
@@ -130,6 +190,35 @@ def _detect_blind_spots(elements: list[UIElement], raw_nodes: int, screen_w: int
     return warnings
 
 
+def _finalize_elements(
+    candidates: list[UIElement],
+    top_window: bool,
+    max_elements: int,
+) -> tuple[list[UIElement], int, bool, int]:
+    """Apply optional --top-window filtering, visibility sorting, truncation, and 1-based indexing."""
+    window_ids = sorted({el.window_index for el in candidates})
+    window_count = max(1, len(window_ids))
+
+    filtered = candidates
+    if top_window and len(window_ids) > 1:
+        top_wid = window_ids[-1]
+        filtered = [el for el in candidates if el.window_index == top_wid]
+
+    # Prefer explicitly visible elements ahead of hidden/alpha=0 ones while preserving relative order
+    filtered.sort(key=lambda el: (0 if el.visible else 1))
+
+    total_visible = len(filtered)
+    truncated = False
+    if max_elements > 0 and total_visible > max_elements:
+        filtered = filtered[:max_elements]
+        truncated = True
+
+    for idx, el in enumerate(filtered, start=1):
+        el.index = idx
+
+    return filtered, total_visible, truncated, window_count
+
+
 def parse_wda_xml(
     xml_text: str,
     udid: str,
@@ -137,6 +226,8 @@ def parse_wda_xml(
     screen_height: int = 0,
     interactive_only: bool = False,
     include_offscreen: bool = False,
+    include_containers: bool = False,
+    top_window: bool = False,
     max_elements: int = 120,
     backend: str = "wda",
     elapsed_ms: float = 0.0,
@@ -164,7 +255,6 @@ def parse_wda_xml(
             elapsed_ms=elapsed_ms,
         )
 
-    # Infer logical viewport from Application node if not supplied
     app_node = root if root.tag.endswith("Application") else root.find(".//XCUIElementTypeApplication")
     if app_node is not None:
         if screen_width <= 0:
@@ -172,16 +262,30 @@ def parse_wda_xml(
         if screen_height <= 0:
             screen_height = _to_int(app_node.attrib.get("height"), 0)
 
-    elements: list[UIElement] = []
-    seen_keys: set[tuple[str, str, int, int, int, int]] = set()
+    candidates: list[UIElement] = []
+    seen_keys: set[tuple[int, str, str, int, int, int, int]] = set()
     total_raw = 0
     ghost_count = 0
+    visible_static_text_count = 0
+    next_window_idx = 0
 
-    for node in root.iter():
+    def _walk(node: ET.Element, current_window: int) -> None:
+        nonlocal total_raw, ghost_count, visible_static_text_count, next_window_idx
         total_raw += 1
         role = _normalize_role(node.tag)
-        if role in ("AppiumAUT", "Application", "Window", "ScrollView", "Table", "CollectionView", "LayoutArea"):
-            continue
+
+        win_idx = current_window
+        if role == "Window":
+            next_window_idx += 1
+            win_idx = next_window_idx
+            for child in node:
+                _walk(child, win_idx)
+            return
+
+        if role in ("AppiumAUT", "Application"):
+            for child in node:
+                _walk(child, win_idx)
+            return
 
         x = _to_int(node.attrib.get("x"), 0)
         y = _to_int(node.attrib.get("y"), 0)
@@ -192,47 +296,73 @@ def parse_wda_xml(
         offscreen, is_ghost = _is_offscreen_or_ghost(bounds, screen_width, screen_height)
         if is_ghost:
             ghost_count += 1
-        if offscreen and not include_offscreen:
-            continue
 
+        visible = _node_visible_flag(node.attrib)
         enabled = _to_bool(node.attrib.get("enabled"), True)
         accessible = _to_bool(node.attrib.get("accessible"), False)
         label = (node.attrib.get("label") or "").strip()
         name = (node.attrib.get("name") or "").strip()
         value = (node.attrib.get("value") or "").strip()
 
-        # In WDA XML, `name` holds accessibilityIdentifier when set, otherwise mirrors label
         identifier = name if name and name != label else ""
         if not label and name:
             label = name
 
-        interactive = role in INTERACTIVE_ROLES or (accessible and role not in ("StaticText", "Other"))
-        if interactive_only and not interactive:
-            continue
-        if not _is_interesting(role, label, identifier, value, interactive):
-            continue
+        interactive = role in INTERACTIVE_ROLES or (accessible and role not in ("StaticText", "Other", "Group"))
+        has_children = len(node) > 0
 
-        dedup_key = (role, label or value or identifier, x, y, w, h)
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
+        if not offscreen and visible and role == "StaticText" and (label or value):
+            visible_static_text_count += 1
 
-        elements.append(
-            UIElement(
-                index=len(elements) + 1,
-                role=role,
-                label=label,
-                identifier=identifier,
-                value=value if value != label else "",
-                bounds=bounds,
-                enabled=enabled,
-                interactive=interactive,
-            )
-        )
-        if max_elements > 0 and len(elements) >= max_elements:
-            break
+        skip = False
+        if offscreen and not include_offscreen:
+            skip = True
+        elif not visible and not include_offscreen:
+            skip = True
+        elif not include_containers and _is_pure_layout_container(role, label, value, interactive, has_children):
+            skip = True
+        elif role in ("ScrollView", "Table", "CollectionView", "LayoutArea") and not include_containers:
+            skip = True
+        elif interactive_only and not interactive:
+            skip = True
+        elif not _is_interesting(role, label, identifier, value, interactive):
+            skip = True
 
-    warnings = _detect_blind_spots(elements, total_raw, screen_width, screen_height)
+        if not skip:
+            dedup_key = (win_idx, role, label or value or identifier, x, y, w, h)
+            if dedup_key not in seen_keys:
+                seen_keys.add(dedup_key)
+                candidates.append(
+                    UIElement(
+                        index=0,
+                        role=role,
+                        label=label,
+                        identifier=identifier,
+                        value=value if value != label else "",
+                        bounds=bounds,
+                        enabled=enabled,
+                        interactive=interactive,
+                        window_index=win_idx,
+                        visible=visible,
+                    )
+                )
+
+        for child in node:
+            _walk(child, win_idx)
+
+    _walk(root, 0)
+
+    elements, total_visible, truncated, window_count = _finalize_elements(
+        candidates, top_window=top_window, max_elements=max_elements
+    )
+    warnings = _detect_blind_spots(
+        elements,
+        total_raw,
+        screen_width,
+        screen_height,
+        interactive_only=interactive_only,
+        visible_static_text_count=visible_static_text_count,
+    )
     return TreeSnapshot(
         udid=udid,
         backend=backend,
@@ -240,7 +370,11 @@ def parse_wda_xml(
         screen_height=screen_height,
         elements=elements,
         total_raw_nodes=total_raw,
+        total_visible_elements=total_visible,
+        truncated=truncated,
         ghost_nodes_filtered=ghost_count,
+        window_count=max(window_count, next_window_idx or 1),
+        visible_static_text_count=visible_static_text_count,
         warnings=warnings,
         elapsed_ms=elapsed_ms,
     )
@@ -251,7 +385,6 @@ def _extract_axe_nodes(raw_data: Any) -> list[dict[str, Any]]:
     if isinstance(raw_data, list):
         return [n for n in raw_data if isinstance(n, dict)]
     if isinstance(raw_data, dict):
-        # `axe serve` response envelope: {"command": "describe-ui", "data": {"result": [...]}}
         data = raw_data.get("data")
         if isinstance(data, dict):
             res = data.get("result")
@@ -273,6 +406,8 @@ def parse_axe_json(
     screen_height: int = 0,
     interactive_only: bool = False,
     include_offscreen: bool = False,
+    include_containers: bool = False,
+    top_window: bool = False,
     max_elements: int = 120,
     backend: str = "simulator",
     elapsed_ms: float = 0.0,
@@ -292,7 +427,6 @@ def parse_axe_json(
             elapsed_ms=elapsed_ms,
         )
 
-    # Infer logical screen dimensions from root Application frame
     for r in roots:
         frame = r.get("frame") or {}
         if screen_width <= 0:
@@ -302,29 +436,34 @@ def parse_axe_json(
         if screen_width > 0 and screen_height > 0:
             break
 
-    elements: list[UIElement] = []
-    seen_keys: set[tuple[str, str, int, int, int, int]] = set()
+    candidates: list[UIElement] = []
+    seen_keys: set[tuple[int, str, str, int, int, int, int]] = set()
     total_raw = 0
     ghost_count = 0
+    visible_static_text_count = 0
+    next_window_idx = 0
 
-    stack: list[dict[str, Any]] = list(reversed(roots))
+    # Iterative DFS carrying (node, window_index)
+    stack: list[tuple[dict[str, Any], int]] = [(r, 0) for r in reversed(roots)]
     while stack:
-        node = stack.pop()
+        node, cur_win = stack.pop()
         total_raw += 1
 
-        children = node.get("children")
-        if isinstance(children, list) and children:
-            for child in reversed(children):
-                if isinstance(child, dict):
-                    stack.append(child)
-
         role = _normalize_role(str(node.get("type") or node.get("role") or "Other"))
+        children_raw = node.get("children")
+        children = [c for c in children_raw if isinstance(c, dict)] if isinstance(children_raw, list) else []
+
+        win_idx = cur_win
+        if role == "Window":
+            next_window_idx += 1
+            win_idx = next_window_idx
+
+        if children:
+            for child in reversed(children):
+                stack.append((child, win_idx))
+
         if role in ("Application", "Window"):
             continue
-        if role in ("Group", "ScrollArea", "ScrollView"):
-            # Skip pure layout wrappers unless they carry an explicit identifier/label
-            if not (node.get("AXUniqueId") or node.get("AXLabel") or node.get("title")):
-                continue
 
         frame = node.get("frame") or {}
         bounds = Bounds(
@@ -337,9 +476,8 @@ def parse_axe_json(
         offscreen, is_ghost = _is_offscreen_or_ghost(bounds, screen_width, screen_height)
         if is_ghost:
             ghost_count += 1
-        if offscreen and not include_offscreen:
-            continue
 
+        visible = _node_visible_flag(node)
         label = str(node.get("AXLabel") or node.get("title") or node.get("label") or "").strip()
         identifier = str(node.get("AXUniqueId") or node.get("identifier") or "").strip()
         value = str(node.get("AXValue") or node.get("value") or "").strip()
@@ -347,19 +485,29 @@ def parse_axe_json(
         traits = str(node.get("traits") or "").strip()
 
         interactive = role in INTERACTIVE_ROLES or "button" in traits.lower()
+
+        if not offscreen and visible and role == "StaticText" and (label or value):
+            visible_static_text_count += 1
+
+        if offscreen and not include_offscreen:
+            continue
+        if not visible and not include_offscreen:
+            continue
+        if not include_containers and _is_pure_layout_container(role, label, value, interactive, bool(children)):
+            continue
         if interactive_only and not interactive:
             continue
         if not _is_interesting(role, label, identifier, value, interactive):
             continue
 
-        dedup_key = (role, label or value or identifier, bounds.x, bounds.y, bounds.width, bounds.height)
+        dedup_key = (win_idx, role, label or value or identifier, bounds.x, bounds.y, bounds.width, bounds.height)
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
 
-        elements.append(
+        candidates.append(
             UIElement(
-                index=len(elements) + 1,
+                index=0,
                 role=role,
                 label=label,
                 identifier=identifier,
@@ -368,12 +516,22 @@ def parse_axe_json(
                 enabled=enabled,
                 interactive=interactive,
                 traits=traits,
+                window_index=win_idx,
+                visible=visible,
             )
         )
-        if max_elements > 0 and len(elements) >= max_elements:
-            break
 
-    warnings = _detect_blind_spots(elements, total_raw, screen_width, screen_height)
+    elements, total_visible, truncated, window_count = _finalize_elements(
+        candidates, top_window=top_window, max_elements=max_elements
+    )
+    warnings = _detect_blind_spots(
+        elements,
+        total_raw,
+        screen_width,
+        screen_height,
+        interactive_only=interactive_only,
+        visible_static_text_count=visible_static_text_count,
+    )
     return TreeSnapshot(
         udid=udid,
         backend=backend,
@@ -381,7 +539,11 @@ def parse_axe_json(
         screen_height=screen_height,
         elements=elements,
         total_raw_nodes=total_raw,
+        total_visible_elements=total_visible,
+        truncated=truncated,
         ghost_nodes_filtered=ghost_count,
+        window_count=max(window_count, next_window_idx or 1),
+        visible_static_text_count=visible_static_text_count,
         warnings=warnings,
         elapsed_ms=elapsed_ms,
     )
@@ -389,16 +551,26 @@ def parse_axe_json(
 
 def format_tree_text(snapshot: TreeSnapshot) -> str:
     """Format a TreeSnapshot into compact, LLM-friendly numbered lines."""
+    trunc_part = (
+        f", truncated: showing {len(snapshot.elements)} of {snapshot.total_visible_elements}"
+        if snapshot.truncated
+        else ""
+    )
+    win_part = f", windows={snapshot.window_count}" if snapshot.window_count > 1 else ""
     lines: list[str] = [
         f"# UI Tree ({snapshot.backend}) {snapshot.screen_width}x{snapshot.screen_height}pt | "
-        f"{len(snapshot.elements)} elements (raw={snapshot.total_raw_nodes}, ghosts_filtered={snapshot.ghost_nodes_filtered}) "
-        f"in {snapshot.elapsed_ms:.0f}ms"
+        f"{len(snapshot.elements)} elements (raw={snapshot.total_raw_nodes}, ghosts_filtered={snapshot.ghost_nodes_filtered}"
+        f"{win_part}{trunc_part}) in {snapshot.elapsed_ms:.0f}ms"
     ]
     for w in snapshot.warnings:
         lines.append(f"! {w}")
 
+    show_win = snapshot.window_count > 1
     for el in snapshot.elements:
-        parts = [f"[{el.index}]", el.role]
+        parts = [f"[{el.index}]"]
+        if show_win and el.window_index > 0:
+            parts.append(f"[w{el.window_index}]")
+        parts.append(el.role)
         if el.label:
             parts.append(f"'{el.label}'")
         if el.identifier:
@@ -407,6 +579,8 @@ def format_tree_text(snapshot: TreeSnapshot) -> str:
             parts.append(f"val='{el.value}'")
         if not el.enabled:
             parts.append("disabled")
+        if not el.visible:
+            parts.append("hidden")
         if el.bounds:
             cx, cy = el.bounds.center
             parts.append(f"@({cx},{cy}) [{el.bounds.x},{el.bounds.y},{el.bounds.width}x{el.bounds.height}]")
@@ -415,7 +589,7 @@ def format_tree_text(snapshot: TreeSnapshot) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Per-UDID element index cache (enables `iap click --index 3` across calls)
+# Per-UDID element index cache (written ONLY by explicit tree/observe/snap --som)
 # ---------------------------------------------------------------------------
 
 def _cache_path(udid: str) -> Path:
@@ -427,8 +601,10 @@ def _cache_path(udid: str) -> Path:
 
 def save_element_cache(snapshot: TreeSnapshot) -> None:
     try:
+        payload = snapshot.to_dict()
+        payload["cached_at"] = time.time()
         _cache_path(snapshot.udid).write_text(
-            json.dumps(snapshot.to_dict(), ensure_ascii=False),
+            json.dumps(payload, ensure_ascii=False),
             encoding="utf-8",
         )
     except OSError:
@@ -440,6 +616,12 @@ def load_element_cache(udid: str) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        cached_at = data.get("cached_at")
+        if isinstance(cached_at, (int, float)):
+            data["age_sec"] = round(max(0.0, time.time() - cached_at), 1)
+        else:
+            data["age_sec"] = None
+        return data
     except (OSError, json.JSONDecodeError):
         return None

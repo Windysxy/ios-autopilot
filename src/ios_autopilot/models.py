@@ -60,6 +60,8 @@ class UIElement:
     enabled: bool = True
     interactive: bool = False
     traits: str = ""
+    window_index: int = 0
+    visible: bool = True
 
     def display_label(self) -> str:
         return self.label or self.value or self.identifier
@@ -75,6 +77,8 @@ class UIElement:
             "enabled": self.enabled,
             "interactive": self.interactive,
             "traits": self.traits,
+            "window_index": self.window_index,
+            "visible": self.visible,
         }
 
 
@@ -88,7 +92,11 @@ class TreeSnapshot:
     screen_height: int
     elements: list[UIElement] = field(default_factory=list)
     total_raw_nodes: int = 0
+    total_visible_elements: int = 0
+    truncated: bool = False
     ghost_nodes_filtered: int = 0
+    window_count: int = 1
+    visible_static_text_count: int = 0
     warnings: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
 
@@ -98,7 +106,11 @@ class TreeSnapshot:
             "backend": self.backend,
             "screen": {"width": self.screen_width, "height": self.screen_height},
             "total_raw_nodes": self.total_raw_nodes,
+            "total_visible_elements": self.total_visible_elements or len(self.elements),
+            "truncated": self.truncated,
             "ghost_nodes_filtered": self.ghost_nodes_filtered,
+            "window_count": self.window_count,
+            "visible_static_text_count": self.visible_static_text_count,
             "element_count": len(self.elements),
             "warnings": list(self.warnings),
             "elapsed_ms": round(self.elapsed_ms, 1),

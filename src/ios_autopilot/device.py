@@ -401,3 +401,108 @@ def mount_ddi(udid: str) -> dict[str, Any]:
         "udid": udid,
         "output": (proc.stdout or proc.stderr).strip(),
     }
+
+
+def list_apps(
+    device: DeviceInfo,
+    filter_text: str | None = None,
+    user_only: bool = False,
+) -> list[dict[str, Any]]:
+    """List installed apps on a Simulator (`simctl listapps`) or physical device (`devicectl`)."""
+    apps: list[dict[str, Any]] = []
+    if device.kind == "simulator":
+        xcrun = find_executable("xcrun")
+        plutil = find_executable("plutil") or "/usr/bin/plutil"
+        if not xcrun:
+            raise DeviceError("`xcrun` not found; cannot list Simulator apps.")
+        proc = run_cmd([xcrun, "simctl", "listapps", device.udid], timeout=20.0, check=True)
+        conv = subprocess.run(
+            [plutil, "-convert", "json", "-o", "-", "-"],
+            input=proc.stdout,
+            text=True,
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+        if conv.returncode != 0 or not conv.stdout.strip():
+            raise DeviceError(f"Failed to parse `simctl listapps` output: {conv.stderr.strip()}")
+        raw = json.loads(conv.stdout)
+        for bid, meta in (raw if isinstance(raw, dict) else {}).items():
+            if not isinstance(meta, dict):
+                continue
+            app_type = str(meta.get("ApplicationType") or "")
+            if user_only and app_type.lower() == "system":
+                continue
+            apps.append(
+                {
+                    "bundle_id": str(meta.get("CFBundleIdentifier") or bid),
+                    "name": str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or ""),
+                    "version": str(meta.get("CFBundleShortVersionString") or meta.get("CFBundleVersion") or ""),
+                    "type": app_type or "Unknown",
+                }
+            )
+    else:
+        xcrun = find_executable("xcrun")
+        loaded = False
+        if xcrun:
+            with tempfile.NamedTemporaryFile(prefix="iap-apps-", suffix=".json", delete=False) as tf:
+                tmp_path = tf.name
+            try:
+                proc = run_cmd(
+                    [xcrun, "devicectl", "device", "info", "apps", "--device", device.udid, "--json-output", tmp_path],
+                    timeout=30.0,
+                )
+                if proc.returncode == 0 and os.path.exists(tmp_path):
+                    data = json.loads(Path(tmp_path).read_text(encoding="utf-8", errors="replace"))
+                    for item in (data.get("result") or {}).get("apps") or []:
+                        bid = str(item.get("bundleIdentifier") or "")
+                        if not bid:
+                            continue
+                        is_removable = bool(item.get("removable", True))
+                        app_type = "User" if is_removable else "System"
+                        if user_only and not is_removable:
+                            continue
+                        apps.append(
+                            {
+                                "bundle_id": bid,
+                                "name": str(item.get("name") or ""),
+                                "version": str(item.get("version") or ""),
+                                "type": app_type,
+                            }
+                        )
+                    loaded = True
+            except (OSError, json.JSONDecodeError):
+                pass
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        if not loaded:
+            pmd3 = pymobiledevice3_cmd()
+            if not pmd3:
+                raise DeviceError("Unable to list physical device apps: neither `devicectl` nor `pymobiledevice3` succeeded.")
+            proc = run_cmd([*pmd3, "apps", "list", "--udid", device.udid, "--no-color"], timeout=30.0, check=True)
+            raw = json.loads(proc.stdout)
+            for bid, meta in (raw if isinstance(raw, dict) else {}).items():
+                if not isinstance(meta, dict):
+                    continue
+                app_type = str(meta.get("ApplicationType") or "")
+                if user_only and app_type.lower() == "system":
+                    continue
+                apps.append(
+                    {
+                        "bundle_id": bid,
+                        "name": str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or ""),
+                        "version": str(meta.get("CFBundleShortVersionString") or ""),
+                        "type": app_type or "Unknown",
+                    }
+                )
+
+    if filter_text:
+        q = filter_text.strip().lower()
+        apps = [a for a in apps if q in a["bundle_id"].lower() or q in a["name"].lower()]
+
+    apps.sort(key=lambda a: (0 if a["type"].lower() == "user" else 1, a["bundle_id"].lower()))
+    return apps

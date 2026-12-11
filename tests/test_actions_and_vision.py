@@ -34,7 +34,14 @@ class _FakeBackend(IOSBackend):
     def get_screen_size(self) -> tuple[int, int]:
         return (393, 852)
 
-    def get_tree(self, interactive_only: bool = False, include_offscreen: bool = False, max_elements: int = 120) -> TreeSnapshot:
+    def get_tree(
+        self,
+        interactive_only: bool = False,
+        include_offscreen: bool = False,
+        include_containers: bool = False,
+        top_window: bool = False,
+        max_elements: int = 120,
+    ) -> TreeSnapshot:
         snap = self._snapshots[min(self._idx, len(self._snapshots) - 1)]
         self._idx += 1
         return snap
@@ -43,7 +50,7 @@ class _FakeBackend(IOSBackend):
         self.taps.append((x, y))
         return {"ok": True, "x": x, "y": y, "backend": self.name, "elapsed_ms": 12.0}
 
-    def type_text(self, text: str, clear: bool = False) -> dict[str, Any]:
+    def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         return {"ok": True, "text": text, "cleared": clear, "backend": self.name, "elapsed_ms": 15.0}
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_s: float = 0.35) -> dict[str, Any]:

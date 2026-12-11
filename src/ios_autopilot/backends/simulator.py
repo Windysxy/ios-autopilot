@@ -20,12 +20,39 @@ from ..models import DeviceInfo, TreeSnapshot
 from ..ui_tree import parse_axe_json
 from .base import BackendError, IOSBackend
 
+_HID_COMMANDS = {"tap", "swipe", "drag", "draw", "type", "button", "key", "key-sequence", "key-combo", "touch", "gesture"}
+_TRANSIENT_HID_PATTERNS = (
+    "dtuhid",
+    "initial guest barrier",
+    "guest barrier timed out",
+    "hid client",
+)
+_TEXT_FIELD_ROLES = {"TextField", "SecureTextField", "SearchField", "TextView"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return default
+
+
+def _is_transient_hid_error(message: str) -> bool:
+    low = (message or "").lower()
+    return any(pat in low for pat in _TRANSIENT_HID_PATTERNS)
+
 
 class _AxeServeSession:
     """Maintains a single warm `axe serve --udid <UDID>` child process.
 
     Benchmarks show this reduces Simulator `describe-ui` latency from ~2.3s
     (cold CLI) down to ~150ms per call (5x faster end-to-end).
+
+    Includes two production safeguards:
+    1. Auto-retries once (recycling the child process) on transient HID errors
+       such as `DTUHID initial guest barrier timed out`.
+    2. Auto-rotates the `axe serve` process after sustained HID calls or
+       repeated slow HID latency to prevent long-session tap latency drift.
     """
 
     def __init__(self, axe_bin: str, udid: str) -> None:
@@ -33,6 +60,15 @@ class _AxeServeSession:
         self.udid = udid
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._hid_calls = 0
+        self._slow_hid_streak = 0
+        self._rotations = 0
+
+    def _rotate_threshold_calls(self) -> int:
+        return _env_int("IAP_AXE_ROTATE_CALLS", 15)
+
+    def _slow_threshold_ms(self) -> int:
+        return _env_int("IAP_AXE_SLOW_MS", 2200)
 
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
@@ -47,7 +83,6 @@ class _AxeServeSession:
             text=True,
             bufsize=1,
         )
-        # Wait for the initial ready JSON line
         if proc.stdout is None:
             proc.kill()
             raise BackendError("Failed to open stdout pipe for `axe serve`.")
@@ -61,18 +96,32 @@ class _AxeServeSession:
             if ready_obj.get("error"):
                 raise BackendError(f"`axe serve` startup error: {ready_obj['error']}")
         except json.JSONDecodeError:
-            # Tolerate non-JSON banner lines if a future AXe version emits one
             pass
 
         self._proc = proc
+        self._hid_calls = 0
+        self._slow_hid_streak = 0
         return proc
 
     def execute(self, command_line: str) -> dict[str, Any]:
+        cmd_head = (command_line.strip().split(None, 1) or [""])[0].lower()
+        is_hid = cmd_head in _HID_COMMANDS
+
         with self._lock:
+            # Proactively rotate long-lived axe serve sessions before HID latency drifts
+            rotate_limit = self._rotate_threshold_calls()
+            if is_hid and self._proc is not None and (
+                (rotate_limit > 0 and self._hid_calls >= rotate_limit)
+                or self._slow_hid_streak >= 2
+            ):
+                self._rotations += 1
+                self.close()
+
             last_err: Exception | None = None
             for attempt in range(2):
                 proc = self._ensure_started()
                 assert proc.stdin is not None and proc.stdout is not None
+                t0 = time.perf_counter()
                 try:
                     proc.stdin.write(command_line.strip() + "\n")
                     proc.stdin.flush()
@@ -81,12 +130,27 @@ class _AxeServeSession:
                         raise EOFError("axe serve closed stdout unexpectedly")
                     data = json.loads(line)
                     if isinstance(data, dict) and data.get("error"):
-                        raise BackendError(f"AXe command `{command_line}` failed: {data['error']}")
+                        err_msg = str(data["error"])
+                        if attempt == 0 and _is_transient_hid_error(err_msg):
+                            self._rotations += 1
+                            self.close()
+                            time.sleep(0.2)
+                            continue
+                        raise BackendError(f"AXe command `{command_line}` failed: {err_msg}")
+
+                    if is_hid:
+                        dt_ms = (time.perf_counter() - t0) * 1000.0
+                        self._hid_calls += 1
+                        if dt_ms >= self._slow_threshold_ms():
+                            self._slow_hid_streak += 1
+                        else:
+                            self._slow_hid_streak = 0
                     return data if isinstance(data, dict) else {"result": data}
                 except (BrokenPipeError, EOFError, OSError, json.JSONDecodeError) as exc:
                     last_err = exc
                     self.close()
                     if attempt == 0:
+                        time.sleep(0.15)
                         continue
             raise BackendError(f"`axe serve` failed on `{command_line}`: {last_err}")
 
@@ -148,13 +212,14 @@ class SimulatorBackend(IOSBackend):
                         return self._screen_size
             except Exception:
                 pass
-        # Default modern iPhone logical size if displays query unavailable
         return (393, 852)
 
     def get_tree(
         self,
         interactive_only: bool = False,
         include_offscreen: bool = False,
+        include_containers: bool = False,
+        top_window: bool = False,
         max_elements: int = 120,
     ) -> TreeSnapshot:
         sess = self._require_axe("tree")
@@ -169,6 +234,8 @@ class SimulatorBackend(IOSBackend):
             screen_height=h,
             interactive_only=interactive_only,
             include_offscreen=include_offscreen,
+            include_containers=include_containers,
+            top_window=top_window,
             max_elements=max_elements,
             backend="simulator(axe-serve)",
             elapsed_ms=elapsed_ms,
@@ -189,21 +256,52 @@ class SimulatorBackend(IOSBackend):
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
-    def type_text(self, text: str, clear: bool = False) -> dict[str, Any]:
+    def _snapshot_text_fields(self) -> list[tuple[str, str, str]]:
+        """Capture current values of visible text inputs for non-ASCII paste verification."""
+        try:
+            snap = self.get_tree(interactive_only=False, max_elements=0)
+            return [
+                (el.role, el.identifier or el.label, el.value or el.label)
+                for el in snap.elements
+                if el.role in _TEXT_FIELD_ROLES
+            ]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _paste_succeeded(
+        text: str,
+        before: list[tuple[str, str, str]],
+        after: list[tuple[str, str, str]],
+    ) -> bool:
+        probe = text.strip()
+        if not probe:
+            return True
+        if any(probe in val for (_, _, val) in after):
+            return True
+        # Also accept if a text field value changed compared to before (e.g. SecureTextField bullet mask)
+        if after and before != after:
+            return True
+        return False
+
+    def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         sess = self._require_axe("type")
         t0 = time.perf_counter()
         if clear:
-            # Cmd+A then Delete (HID 4 = A, 42 = Delete/Backspace)
             sess.execute("key-combo --modifiers 227 --key 4")
             sess.execute("key 42")
 
-        # Pure printable ASCII can use fast `axe type`; Unicode/Chinese uses simctl pbcopy + Cmd+V
         is_ascii = all(32 <= ord(ch) <= 126 for ch in text)
         method = "axe-type"
+        verified: bool | None = None
+        warning: str | None = None
+
         if is_ascii and text:
             sess.execute(f"type {shlex.quote(text)}")
         elif text:
             method = "simctl-pbcopy+paste"
+            before_fields = self._snapshot_text_fields() if verify else []
+
             subprocess.run(
                 ["xcrun", "simctl", "pbcopy", self.device.udid],
                 input=text,
@@ -211,10 +309,41 @@ class SimulatorBackend(IOSBackend):
                 timeout=10.0,
                 check=True,
             )
-            # Cmd+V (HID 227 = Left Command, 25 = V)
             sess.execute("key-combo --modifiers 227 --key 25")
 
-        return {
+            if verify:
+                time.sleep(0.15)
+                after_fields = self._snapshot_text_fields()
+                if self._paste_succeeded(text, before_fields, after_fields):
+                    verified = True
+                else:
+                    # Fallback once via `axe clipboard` + Cmd+V before warning
+                    if self._axe_bin:
+                        try:
+                            subprocess.run(
+                                [self._axe_bin, "clipboard", text, "--udid", self.device.udid],
+                                capture_output=True,
+                                text=True,
+                                timeout=10.0,
+                                check=False,
+                            )
+                            sess.execute("key-combo --modifiers 227 --key 25")
+                            time.sleep(0.15)
+                            after_fields = self._snapshot_text_fields()
+                        except Exception:
+                            pass
+                    if self._paste_succeeded(text, before_fields, after_fields):
+                        method = "axe-clipboard+paste"
+                        verified = True
+                    else:
+                        verified = False
+                        warning = (
+                            "Non-ASCII paste (pbcopy + Cmd+V) did not appear to update any visible text field. "
+                            "Check Simulator menu 'I/O -> Keyboard -> Connect Hardware Keyboard', ensure the field "
+                            "has focus, or use ASCII input / WDA."
+                        )
+
+        res: dict[str, Any] = {
             "ok": True,
             "text": text,
             "cleared": clear,
@@ -222,6 +351,11 @@ class SimulatorBackend(IOSBackend):
             "backend": self.name,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if verified is not None:
+            res["verified"] = verified
+        if warning:
+            res["warning"] = warning
+        return res
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_s: float = 0.35) -> dict[str, Any]:
         sess = self._require_axe("swipe")
@@ -278,7 +412,6 @@ class SimulatorBackend(IOSBackend):
         }
 
     def screenshot(self, out_path: str) -> str:
-        # `xcrun simctl io screenshot` works in both S2 and S3 and writes crisp PNG in ~120ms
         return sim_screenshot(self.device.udid, out_path)
 
     def open_app(self, target: str) -> dict[str, Any]:

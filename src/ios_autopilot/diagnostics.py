@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import platform
 from typing import Any
@@ -54,7 +55,6 @@ def _check_macos_xcode() -> list[DoctorCheck]:
             )
         )
 
-    # Check Xcode 26+/27+ mcpbridge (optional AI build/preview bridge)
     xcrun = find_executable("xcrun")
     if xcrun:
         proc = run_cmd([xcrun, "--find", "mcpbridge"], timeout=5.0)
@@ -95,6 +95,54 @@ def _check_pymobiledevice3() -> DoctorCheck:
             hint="Install with `pip install 'ios-autopilot[device]'` or `uv tool install pymobiledevice3`.",
         )
     return DoctorCheck(name="pymobiledevice3", status="ok", detail=" ".join(cmd))
+
+
+def _check_devtools_security() -> DoctorCheck:
+    """Check macOS `DevToolsSecurity -status` (required for unattended WDA automation on real iPhones)."""
+    exe = find_executable("DevToolsSecurity") or "/usr/sbin/DevToolsSecurity"
+    if not os.path.exists(exe):
+        return DoctorCheck(
+            name="devtools_security",
+            status="info",
+            detail="DevToolsSecurity tool not found on this host.",
+        )
+    proc = run_cmd([exe, "-status"], timeout=5.0)
+    text = (proc.stdout or proc.stderr or "").strip()
+    if "enabled" in text.lower():
+        return DoctorCheck(name="devtools_security", status="ok", detail=text)
+    return DoctorCheck(
+        name="devtools_security",
+        status="warn",
+        detail=text or "Developer mode is currently disabled on macOS.",
+        hint=(
+            "For physical WDA (L2): run `sudo DevToolsSecurity -enable` on Mac AND enable "
+            "`Settings -> Developer -> Enable UI Automation` on the iPhone "
+            "(otherwise xcodebuild hangs 60s with 'Timed out while enabling automation mode')."
+        ),
+    )
+
+
+def _check_tunneld(port: int = 49151) -> DoctorCheck:
+    """Probe `pymobiledevice3 remote tunneld` local control endpoint (default 127.0.0.1:49151)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.8)
+    try:
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        resp.read()
+        return DoctorCheck(
+            name="tunneld",
+            status="ok",
+            detail=f"pymobiledevice3 tunneld is running on 127.0.0.1:{port} (HTTP {resp.status})",
+        )
+    except Exception:
+        return DoctorCheck(
+            name="tunneld",
+            status="warn",
+            detail=f"pymobiledevice3 tunneld not running on 127.0.0.1:{port} (L3 CoreDevice actions need an active tunnel).",
+            hint="Start tunneld with `sudo pymobiledevice3 remote tunneld` before using L3 CoreDevice fallback (or use WDA L2).",
+        )
+    finally:
+        conn.close()
 
 
 def _check_simulators() -> tuple[DoctorCheck, list[DeviceInfo]]:
@@ -154,7 +202,11 @@ def _check_wda(wda_url: str) -> DoctorCheck:
             name="wda",
             status="info",
             detail=f"Not running at {wda_url} (only needed for physical device L2 full UI tree & typing).",
-            hint="For physical device L2: start WebDriverAgent on the iPhone and run `pymobiledevice3 usbmux forward 8100 8100`.",
+            hint=(
+                "For physical device L2: enable `Settings -> Developer -> Enable UI Automation` on iPhone, "
+                "run `sudo DevToolsSecurity -enable` on Mac, start WebDriverAgent, and run "
+                "`pymobiledevice3 usbmux forward 8100 8100`."
+            ),
         )
     finally:
         wda.close()
@@ -194,7 +246,17 @@ def run_doctor(
     wda_check = _check_wda(url)
     bridge_check = _check_bridge(bridge_port)
 
-    checks.extend([axe_check, pmd3_check, sim_check, phys_check, wda_check, bridge_check])
+    checks.extend([axe_check, pmd3_check, sim_check, phys_check])
+
+    tunneld_check: DoctorCheck | None = None
+    if phys:
+        if platform.system() == "Darwin":
+            checks.append(_check_devtools_security())
+        if pmd3_check.status == "ok":
+            tunneld_check = _check_tunneld()
+            checks.append(tunneld_check)
+
+    checks.extend([wda_check, bridge_check])
 
     # Determine ready tiers for both tracks
     if sims:
@@ -212,8 +274,10 @@ def run_doctor(
             phys_tier = "L1 (White-box Bridge + Tuned WDA)"
         elif wda_check.status == "ok":
             phys_tier = "L2 (Tuned WDA)"
+        elif pmd3_check.status == "ok" and tunneld_check is not None and tunneld_check.status == "ok":
+            phys_tier = "L3 (CoreDevice ready via tunneld; start WDA for L2)"
         elif pmd3_check.status == "ok":
-            phys_tier = "L3 (CoreDevice fallback via pymobiledevice3; start WDA for L2)"
+            phys_tier = "L3 needs tunneld (`sudo pymobiledevice3 remote tunneld`) — or start WDA for L2"
         else:
             phys_tier = "Blocked (install pymobiledevice3 or start WDA)"
     else:

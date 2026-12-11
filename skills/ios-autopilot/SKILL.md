@@ -46,6 +46,8 @@ Use `iap` (`ios-autopilot`) to inspect UI trees, tap/type/swipe, manage simulato
    - On slow hardware or CI, pass `--slow` (2x timeout) or `--timeout-scale 2.5`.
 4. **Never fight macOS `remoted` on physical devices**:
    - An iPhone allows only one active RSD tunnel at a time. When forwarding WDA (`8100`) or Debug Bridge (`18282`) alongside Xcode, always use `pymobiledevice3 usbmux forward <port> <port>` (usbmux forwarding does not touch RSD).
+   - For physical WDA (`L2`): enable `Settings -> Developer -> Enable UI Automation` on the iPhone AND run `sudo DevToolsSecurity -enable` on Mac (otherwise `xcodebuild test-without-building` hangs 60s with `Timed out while enabling automation mode`).
+   - If manually signing WDA with a Wildcard Provisioning Profile, set `PROVISIONING_PROFILE_SPECIFIER` ONLY on the `WebDriverAgentRunner` target — never globally on the `xcodebuild` command line (or `WebDriverAgentLib` framework fails with `does not support provisioning profiles`).
 5. **Clean up when done**:
    - If you started `iap daemon`, stop it with `iap daemon stop` after finishing (it also auto-exits after 30 minutes idle).
 
@@ -54,8 +56,9 @@ Use `iap` (`ios-autopilot`) to inspect UI trees, tap/type/swipe, manage simulato
 ```bash
 # Environment & devices
 iap doctor
-iap devices                      # active simulators + physical devices
+iap devices                      # active simulators + physical devices (marks default)
 iap devices --all                # include shut-down simulators
+iap apps --filter "Settings"     # list installed bundle IDs & names (--user-only optional)
 iap prep                         # physical: reveal Dev Mode + mount DDI; sim: boot
 
 # Simulator helpers
@@ -66,15 +69,17 @@ iap sim shutdown
 
 # Observation (semantic first)
 iap tree -i                      # pruned interactive elements (caches [index])
-iap observe                      # tree + auto SoM screenshot if blind spot detected
-iap snap --som                   # lightweight JPEG + numbered #N boxes
+iap tree --top-window            # focus only on topmost Modal/Sheet/Alert window
+iap observe -i                   # auto-falls back to full text tree if 0 interactive roles
+iap snap --som -o /tmp/som.jpg   # lightweight JPEG + numbered #N boxes
 iap state                        # backend tier, screen size, active app, bridge status
-iap syslog --last 30s --lines 60 # recent unified logs
+iap syslog --process MyApp --last 30s --lines 60
 
 # Interaction
 iap open com.apple.Preferences   # launch bundle ID or open deep-link URL
-iap click --index 3              # tap cached element [3]
+iap click --index 3              # tap cached element [3] (never clobbered by wait/click --label)
 iap click --label "General" --wait 5
+iap click --label "Confirm" --top-window
 iap click --id "search_field"
 iap click --xy 200,420
 iap type "Japan" --label "Search" --clear
@@ -92,6 +97,6 @@ iap bridge reset
 iap bridge call /debug/custom -X POST --body '{"flag":true}'
 
 # Speed multipliers
-iap daemon start / status / stop
+iap daemon start / status / restart / stop
 iap batch -c "open com.apple.Preferences; wait --label General; click --label General"
 ```
