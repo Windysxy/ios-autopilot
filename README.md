@@ -63,13 +63,12 @@
 需要 **macOS + Xcode**（真机或模拟器环境）和 Python 3.10+。
 
 ```bash
-# 1. 安装 ios-autopilot CLI（推荐用 uv）
-uv tool install git+https://github.com/Windysxy/ios-autopilot.git
+# 1. 从 PyPI 安装 ios-autopilot CLI（推荐用 uv）
+uv tool install ios-autopilot
 
-# 或者本地源码可编辑安装
-git clone https://github.com/Windysxy/ios-autopilot.git
-cd ios-autopilot
-uv tool install -e .
+# 或者用 pip 安装（如果只需要真机辅助，可附加 [device] 自动装上 pymobiledevice3）
+pip install ios-autopilot
+# pip install "ios-autopilot[device]"
 
 # 2. 模拟器加速依赖（强烈推荐，本地开发完全不需要苹果账号）
 brew install cameroncooke/axe/axe
