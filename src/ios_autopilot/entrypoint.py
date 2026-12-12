@@ -60,9 +60,27 @@ def _should_use_daemon(argv: list[str]) -> bool:
     cmd = _first_command(argv)
     if not cmd or cmd == "daemon":
         return False
-    if cmd == "batch" and ("-" in argv or not sys.stdin.isatty()):
-        return False
+    if cmd == "batch":
+        has_inline_or_file = any(
+            a in ("-c", "--commands", "-f", "--file")
+            or a.startswith("--commands=")
+            or a.startswith("--file=")
+            for a in argv
+        )
+        reads_stdin = "-" in argv or (not has_inline_or_file and not sys.stdin.isatty())
+        if reads_stdin:
+            return False
     return os.path.exists(_socket_path())
+
+
+def _collect_forwarded_env() -> dict[str, str]:
+    """Forward all `IAP_*` runtime tuning vars and `IOS_UDID` to the daemon."""
+    skip = {"IAP_DAEMON_SOCKET", "IAP_NO_DAEMON"}
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if (k.startswith("IAP_") and k not in skip) or k == "IOS_UDID"
+    }
 
 
 def _try_daemon_exec(argv: list[str]) -> int | None:
@@ -70,14 +88,7 @@ def _try_daemon_exec(argv: list[str]) -> int | None:
     payload = {
         "action": "exec",
         "argv": argv,
-        "env": {
-            "IAP_UDID": os.environ.get("IAP_UDID"),
-            "IOS_UDID": os.environ.get("IOS_UDID"),
-            "IAP_BACKEND": os.environ.get("IAP_BACKEND"),
-            "IAP_WDA_URL": os.environ.get("IAP_WDA_URL"),
-            "IAP_BRIDGE_PORT": os.environ.get("IAP_BRIDGE_PORT"),
-            "IAP_TIMEOUT_SCALE": os.environ.get("IAP_TIMEOUT_SCALE"),
-        },
+        "env": _collect_forwarded_env(),
         "cwd": os.getcwd(),
     }
     try:

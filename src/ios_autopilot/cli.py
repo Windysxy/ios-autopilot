@@ -153,7 +153,7 @@ def cmd_devices(ctx: click.Context, include_shutdown: bool) -> None:
     devs = list_devices(include_shutdown=include_shutdown)
     default_udid: str | None = None
     try:
-        default_udid = resolve_device(ctx.obj.get("udid")).udid
+        default_udid = resolve_device(ctx.obj.get("udid"), use_cache=False).udid
     except DeviceError:
         pass
 

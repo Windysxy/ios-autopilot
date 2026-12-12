@@ -162,13 +162,24 @@ class WDABackend(IOSBackend):
                         "waitForIdleTimeout": 0,
                         "animationCoolOffTimeout": 0,
                         "snapshotMaxDepth": 50,
+                        "defaultActiveApplication": "auto",
                     }
                 },
                 retries=1,
             )
+            self._active_app_mode = "auto"
             self._tuned = True
         except Exception:
             self._tuned = True
+
+    def _use_proactive_fast_touch(self) -> bool:
+        """Default to proactive SpringBoard mode for physical tap/swipe (opt-out via IAP_WDA_FAST_INPUT=0)."""
+        raw = os.environ.get("IAP_WDA_FAST_INPUT", "").strip().lower()
+        if raw in ("0", "false", "no"):
+            return False
+        if raw in ("1", "true", "yes"):
+            return True
+        return self.device.kind == "physical"
 
     def _set_active_app_mode(self, mode: str) -> None:
         """Toggle WDA `defaultActiveApplication` (`auto` vs `com.apple.springboard`)."""
@@ -191,10 +202,10 @@ class WDABackend(IOSBackend):
         self,
         action_name: str,
         fn,
+        proactive_springboard: bool = False,
     ) -> tuple[Any, bool]:
-        """Run a coordinate/keyboard WDA action; bypass quiescence via SpringBoard on hang."""
-        fast_input = os.environ.get("IAP_WDA_FAST_INPUT", "").strip() == "1"
-        if fast_input:
+        """Run a coordinate/keyboard WDA action; bypass quiescence via SpringBoard proactively or on hang."""
+        if proactive_springboard:
             self._set_active_app_mode("com.apple.springboard")
 
         try:
@@ -211,10 +222,16 @@ class WDABackend(IOSBackend):
         if self._screen_size is not None:
             return self._screen_size
         sid = self._ensure_session()
-        res = self._request("GET", f"/session/{sid}/window/size")
-        val = res.get("value") or {}
-        w = int(val.get("width") or 390)
-        h = int(val.get("height") or 844)
+        if self.device.kind == "physical":
+            # SpringBoard mode returns exact logical dimensions (~147ms, -40%) and never hangs on video pages
+            self._set_active_app_mode("com.apple.springboard")
+        try:
+            res = self._request("GET", f"/session/{sid}/window/size", timeout=5.0, retries=1)
+            val = res.get("value") or {}
+            w = int(val.get("width") or 390)
+            h = int(val.get("height") or 844)
+        except Exception:
+            w, h = 390, 844
         self._screen_size = (w, h)
         return self._screen_size
 
@@ -285,7 +302,7 @@ class WDABackend(IOSBackend):
                             "actions": [
                                 {"type": "pointerMove", "duration": 0, "x": x, "y": y},
                                 {"type": "pointerDown", "button": 0},
-                                {"type": "pause", "duration": 40},
+                                {"type": "pause", "duration": 60},
                                 {"type": "pointerUp", "button": 0},
                             ],
                         }
@@ -295,7 +312,11 @@ class WDABackend(IOSBackend):
                 retries=1,
             )
 
-        _, bypassed = self._run_with_quiescence_fallback("tap", _do)
+        _, bypassed = self._run_with_quiescence_fallback(
+            "tap",
+            _do,
+            proactive_springboard=self._use_proactive_fast_touch(),
+        )
         res: dict[str, Any] = {
             "ok": True,
             "x": x,
@@ -307,20 +328,59 @@ class WDABackend(IOSBackend):
             res["quiescence_bypass"] = True
         return res
 
+    def _try_native_clear(self, sid: str, timeout: float) -> bool:
+        """Clear the focused field natively via `/element/active` + `/clear` (~600-900ms faster than 40 backspaces)."""
+        try:
+            active = self._request(
+                "GET",
+                f"/session/{sid}/element/active",
+                timeout=min(4.0, timeout),
+                retries=1,
+            )
+            val = active.get("value") or {}
+            eid = (
+                val.get("ELEMENT")
+                or val.get("element-6066-11e4-a52e-4f735466cecf")
+                if isinstance(val, dict)
+                else None
+            )
+            if not eid:
+                return False
+            self._request(
+                "POST",
+                f"/session/{sid}/element/{eid}/clear",
+                body={},
+                timeout=min(5.0, timeout),
+                retries=1,
+            )
+            return True
+        except Exception:
+            return False
+
     def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
         sid = self._ensure_session()
         input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
+        force_fast = os.environ.get("IAP_WDA_FAST_INPUT", "").strip().lower() in ("1", "true", "yes")
+        if not force_fast:
+            # Typing & active-element clear target the foreground app cleanly in `auto` mode
+            self._set_active_app_mode("auto")
         t0 = time.perf_counter()
+        clear_method: str | None = None
 
         def _do() -> Any:
+            nonlocal clear_method
             if clear:
-                self._request(
-                    "POST",
-                    f"/session/{sid}/wda/keys",
-                    body={"value": ["\b"] * 40},
-                    timeout=input_timeout,
-                    retries=1,
-                )
+                if self._try_native_clear(sid, input_timeout):
+                    clear_method = "native"
+                else:
+                    clear_method = "backspaces"
+                    self._request(
+                        "POST",
+                        f"/session/{sid}/wda/keys",
+                        body={"value": ["\b"] * 40},
+                        timeout=input_timeout,
+                        retries=1,
+                    )
             if text:
                 self._request(
                     "POST",
@@ -330,7 +390,7 @@ class WDABackend(IOSBackend):
                     retries=1,
                 )
 
-        _, bypassed = self._run_with_quiescence_fallback("type", _do)
+        _, bypassed = self._run_with_quiescence_fallback("type", _do, proactive_springboard=force_fast)
         res: dict[str, Any] = {
             "ok": True,
             "text": text,
@@ -338,6 +398,8 @@ class WDABackend(IOSBackend):
             "backend": self.name,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if clear_method:
+            res["clear_method"] = clear_method
         if bypassed:
             res["quiescence_bypass"] = True
         return res
@@ -371,7 +433,11 @@ class WDABackend(IOSBackend):
                 retries=1,
             )
 
-        _, bypassed = self._run_with_quiescence_fallback("swipe", _do)
+        _, bypassed = self._run_with_quiescence_fallback(
+            "swipe",
+            _do,
+            proactive_springboard=self._use_proactive_fast_touch(),
+        )
         res: dict[str, Any] = {
             "ok": True,
             "from": [x1, y1],

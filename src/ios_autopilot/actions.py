@@ -283,11 +283,14 @@ def action_click(
     wait_timeout: float = 0.0,
     timeout_scale: float = 1.0,
 ) -> dict[str, Any]:
+    t_total = time.perf_counter()
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
 
     if xy is not None:
         x, y = _parse_xy(xy)
         res = be.tap(x, y)
+        res["tap_elapsed_ms"] = res.get("elapsed_ms")
+        res["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
         res["target"] = {"xy": [x, y]}
         return res
 
@@ -297,6 +300,8 @@ def action_click(
             raise BackendError(f"Cached element [{index}] has no screen coordinates.")
         cx, cy = el.bounds.center
         res = be.tap(cx, cy)
+        res["tap_elapsed_ms"] = res.get("elapsed_ms")
+        res["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
         res["target"] = el.to_dict()
         res["from_cache_index"] = index
         res["cache_mode"] = cache_mode
@@ -313,10 +318,13 @@ def action_click(
         raise ValueError("Specify one of --index, --label/--text, --id, or --xy.")
 
     deadline = time.perf_counter() + max(0.0, wait_timeout) * max(0.1, timeout_scale)
+    tree_elapsed_ms = 0.0
     while True:
         # Full scan (`max_elements=0`) so bottom TabBars/Sheets are never truncated,
         # and DO NOT overwrite the user's `--index` cache from explicit `tree`/`observe`.
+        t_tree = time.perf_counter()
         snap = be.get_tree(interactive_only=False, top_window=top_window, max_elements=0)
+        tree_elapsed_ms += (time.perf_counter() - t_tree) * 1000.0
         matches = _match_elements(
             snap.elements,
             label=label,
@@ -333,6 +341,9 @@ def action_click(
                 )
             cx, cy = chosen.bounds.center
             res = be.tap(cx, cy)
+            res["tap_elapsed_ms"] = res.get("elapsed_ms")
+            res["tree_elapsed_ms"] = round(tree_elapsed_ms, 1)
+            res["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
             res["target"] = chosen.to_dict()
             res["match_count"] = len(matches)
             res["picked_instance"] = picked_idx

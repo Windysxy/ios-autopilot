@@ -86,12 +86,15 @@ def test_wda_backend_applies_speed_tuning_and_excluded_attributes() -> None:
         wda.type_text("蓝牙")
         wda.close()
 
-        # Verify speed tuning settings were sent automatically
+        # Verify speed tuning settings + proactive SpringBoard tap + auto restore before typing
         settings_calls = [b for (m, p, b) in srv.recorded if p == "/session/sid-1/appium/settings"]
-        assert len(settings_calls) == 1
+        assert len(settings_calls) == 3
         assert settings_calls[0]["settings"]["waitForIdleTimeout"] == 0
         assert settings_calls[0]["settings"]["animationCoolOffTimeout"] == 0
         assert settings_calls[0]["settings"]["snapshotMaxDepth"] == 50
+        assert settings_calls[0]["settings"]["defaultActiveApplication"] == "auto"
+        assert settings_calls[1]["settings"]["defaultActiveApplication"] == "com.apple.springboard"
+        assert settings_calls[2]["settings"]["defaultActiveApplication"] == "auto"
 
         # Verify `/source?excluded_attributes=visible` was used
         assert any(p == "/source?excluded_attributes=visible" for (_, p, _) in srv.recorded)

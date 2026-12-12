@@ -43,7 +43,7 @@ Use `iap` (`ios-autopilot`) to inspect UI trees, tap/type/swipe, manage simulato
    - Only fall back to `iap snap --som` when the full non-`-i` tree still lacks the controls you need (games, WebViews, custom Canvas), or when verifying visual styling.
 2. **Dynamic video / live-feed / continuous-animation pages (WDA anti-hang rule)**:
    - On physical devices, calling `iap tree` / `iap observe` directly on a playing video feed or continuously animating screen can block WDA's main thread.
-   - Instead, use `iap snap` (automatically falls back to DVT screenshot if WDA is blocked) + `iap click --xy X,Y` (or set `IAP_WDA_FAST_INPUT=1` to bypass quiescence via SpringBoard) to leave the dynamic screen first, confirm you are on a static page, and then call `iap tree`.
+   - Coordinate `iap click --xy` and `iap swipe` proactively use SpringBoard fast-touch mode by default on physical devices (opt-out with `IAP_WDA_FAST_INPUT=0`), so they never trigger the first-tap quiescence hang. Use `iap snap` (auto-falls back to DVT screenshot if WDA is blocked) + `iap click --xy X,Y` to leave the dynamic screen first, confirm you are on a static page, and then call `iap tree`.
    - If WDA ever becomes unresponsive after a heavy animation page, recover cleanly with `iap wda restart`.
 3. **Custom modals (`UIModalPresentationCustom`) & multi-window assertions**:
    - On iOS, custom modals and bottom sheets keep the underlying page's views alive in the accessibility tree!

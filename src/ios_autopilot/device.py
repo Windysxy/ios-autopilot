@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import http.client
 import json
 import os
@@ -9,10 +11,46 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from .models import DeviceInfo
+
+_PHYS_UDID_RE = re.compile(r"^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})$")
+_SIM_UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+
+_DEVICE_CACHE_LOCK = threading.Lock()
+_DEVICE_CACHE: dict[tuple[str, str], tuple[float, DeviceInfo]] = {}
+_SCOPED_DEVICE: contextvars.ContextVar[DeviceInfo | None] = contextvars.ContextVar("iap_scoped_device", default=None)
+
+
+def _device_cache_ttl() -> float:
+    raw = os.environ.get("IAP_DEVICE_CACHE_TTL_SEC", "").strip()
+    if not raw:
+        return 30.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 30.0
+
+
+def invalidate_device_cache() -> None:
+    """Clear the in-process `resolve_device()` TTL cache."""
+    with _DEVICE_CACHE_LOCK:
+        _DEVICE_CACHE.clear()
+
+
+@contextlib.contextmanager
+def scoped_resolved_device(device: DeviceInfo | None) -> Iterator[None]:
+    """Pin a pre-resolved DeviceInfo for the duration of a batch or multi-step operation."""
+    token = _SCOPED_DEVICE.set(device)
+    try:
+        yield
+    finally:
+        _SCOPED_DEVICE.reset(token)
 
 
 class DeviceError(RuntimeError):
@@ -255,40 +293,97 @@ def list_devices(include_shutdown: bool = False) -> list[DeviceInfo]:
     return [*sims, *phys]
 
 
-def resolve_device(udid: str | None = None) -> DeviceInfo:
-    """Resolve the target iOS device or simulator from CLI flag, env var, or auto-discovery."""
+def resolve_device(udid: str | None = None, use_cache: bool = True) -> DeviceInfo:
+    """Resolve the target iOS device or simulator with TTL caching and UDID-format fast-paths.
+
+    Fast-paths avoid running `xcrun simctl list devices -j` (~1s) when an explicit
+    physical iPhone UDID is provided, and cache resolved targets for 30s inside
+    `iap daemon` / `iap batch` (`IAP_DEVICE_CACHE_TTL_SEC`).
+    """
     target = (udid or os.environ.get("IAP_UDID") or os.environ.get("IOS_UDID") or "").strip()
 
-    all_sims = list_simulators(include_shutdown=True)
-    phys = list_physical_devices()
-    all_known = [*all_sims, *phys]
+    # Reuse batch-scoped DeviceInfo if already resolved for this batch
+    scoped = _SCOPED_DEVICE.get()
+    if use_cache and scoped is not None and (not target or target in (scoped.udid, scoped.name)):
+        return scoped
+
+    prefer_sim = os.environ.get("IAP_PREFER_SIMULATOR", "1")
+    cache_key = (target or "__auto__", prefer_sim)
+    ttl = _device_cache_ttl()
+
+    if use_cache and ttl > 0:
+        now = time.monotonic()
+        with _DEVICE_CACHE_LOCK:
+            hit = _DEVICE_CACHE.get(cache_key)
+            if hit is not None and (now - hit[0]) < ttl:
+                return hit[1]
+
+    resolved: DeviceInfo | None = None
 
     if target:
-        for dev in all_known:
-            if dev.udid == target or dev.name == target:
-                return dev
-        # Allow passing a simulator/physical UDID directly even if devicectl hasn't indexed it yet
-        kind = "simulator" if len(target) == 36 and target.count("-") == 4 else "physical"
-        return DeviceInfo(udid=target, name=target, kind=kind, state="unknown")
+        if _PHYS_UDID_RE.match(target):
+            # Physical iPhone/iPad UDID fast-path: skip slow `xcrun simctl` (~1s) entirely
+            phys = list_physical_devices()
+            for dev in phys:
+                if dev.udid == target or dev.name == target:
+                    resolved = dev
+                    break
+            if resolved is None:
+                resolved = DeviceInfo(udid=target, name=target, kind="physical", state="unknown")
+        elif _SIM_UUID_RE.match(target):
+            # Simulator UUID fast-path: query simulators first, only query physical on miss
+            sims = list_simulators(include_shutdown=True)
+            for dev in sims:
+                if dev.udid == target or dev.name == target:
+                    resolved = dev
+                    break
+            if resolved is None:
+                for dev in list_physical_devices():
+                    if dev.udid == target or dev.name == target:
+                        resolved = dev
+                        break
+            if resolved is None:
+                resolved = DeviceInfo(udid=target, name=target, kind="simulator", state="unknown")
+        else:
+            all_known = [*list_simulators(include_shutdown=True), *list_physical_devices()]
+            for dev in all_known:
+                if dev.udid == target or dev.name == target:
+                    resolved = dev
+                    break
+            if resolved is None:
+                kind = "simulator" if _SIM_UUID_RE.match(target) else "physical"
+                resolved = DeviceInfo(udid=target, name=target, kind=kind, state="unknown")
+    else:
+        all_sims = list_simulators(include_shutdown=True)
+        phys = list_physical_devices()
+        booted_sims = [d for d in all_sims if d.state == "booted"]
+        active = [*booted_sims, *phys]
 
-    booted_sims = [d for d in all_sims if d.state == "booted"]
-    active = [*booted_sims, *phys]
+        if len(active) == 1:
+            resolved = active[0]
+        elif len(active) > 1:
+            if len(booted_sims) == 1 and prefer_sim == "1":
+                resolved = booted_sims[0]
+            else:
+                listing = "\n".join(
+                    f"  - {d.udid}  ({d.kind}, {d.state})  {d.name} {d.os_version}".rstrip() for d in active
+                )
+                raise DeviceError(
+                    "Multiple iOS devices/simulators are active. Pass `-u <UDID>` or set `IAP_UDID`:\n" + listing
+                )
+        else:
+            hint = "Boot a simulator with `iap sim boot` or connect an unlocked iPhone via USB."
+            if all_sims:
+                hint = (
+                    f"No simulator is booted and no physical iPhone is connected. "
+                    f"Try `iap sim boot {all_sims[0].udid}` ({all_sims[0].name})."
+                )
+            raise DeviceError(hint)
 
-    if len(active) == 1:
-        return active[0]
-    if len(active) > 1:
-        # Prefer a single booted simulator when developing locally if only one simulator is booted
-        if len(booted_sims) == 1 and os.environ.get("IAP_PREFER_SIMULATOR", "1") == "1":
-            return booted_sims[0]
-        listing = "\n".join(f"  - {d.udid}  ({d.kind}, {d.state})  {d.name} {d.os_version}".rstrip() for d in active)
-        raise DeviceError(
-            "Multiple iOS devices/simulators are active. Pass `-u <UDID>` or set `IAP_UDID`:\n" + listing
-        )
-
-    hint = "Boot a simulator with `iap sim boot` or connect an unlocked iPhone via USB."
-    if all_sims:
-        hint = f"No simulator is booted and no physical iPhone is connected. Try `iap sim boot {all_sims[0].udid}` ({all_sims[0].name})."
-    raise DeviceError(hint)
+    if use_cache and ttl > 0:
+        with _DEVICE_CACHE_LOCK:
+            _DEVICE_CACHE[cache_key] = (time.monotonic(), resolved)
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -321,12 +416,14 @@ def sim_boot(udid: str | None = None) -> DeviceInfo:
         run_cmd(["xcrun", "simctl", "boot", target.udid], timeout=60.0, check=True)
         run_cmd(["xcrun", "simctl", "bootstatus", target.udid, "-b"], timeout=120.0, check=False)
         target.state = "booted"
+        invalidate_device_cache()
     return target
 
 
 def sim_shutdown(udid: str) -> dict[str, Any]:
     """Shut down a running simulator."""
     run_cmd(["xcrun", "simctl", "shutdown", udid], timeout=30.0, check=False)
+    invalidate_device_cache()
     return {"ok": True, "udid": udid, "state": "shutdown"}
 
 

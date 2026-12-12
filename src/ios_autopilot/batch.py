@@ -17,7 +17,7 @@ from typing import Any
 
 import click
 
-from .device import resolve_device
+from .device import resolve_device, scoped_resolved_device
 
 _POSITIONAL_KEYS = {
     "open": ("target",),
@@ -199,115 +199,117 @@ def run_batch(
             "results": [],
         }
 
+    resolved_dev = None
     resolved_udid = udid
-    if resolved_udid is None:
-        needs_device = [s for s in steps if s and s[0] not in ("sleep", "devices", "doctor", "bridge")]
-        if needs_device:
-            resolved_udid = resolve_device(None).udid
+    needs_device = [s for s in steps if s and s[0] not in ("sleep", "devices", "doctor", "bridge")]
+    if needs_device:
+        resolved_dev = resolve_device(udid)
+        resolved_udid = resolved_dev.udid
 
     results: list[dict[str, Any]] = []
     passed = 0
     overall_ok = True
 
-    for idx, tokens in enumerate(steps, start=1):
-        cmd_name = tokens[0]
-        t_step = time.perf_counter()
+    with scoped_resolved_device(resolved_dev):
+        for idx, tokens in enumerate(steps, start=1):
+            cmd_name = tokens[0]
+            t_step = time.perf_counter()
 
-        if cmd_name == "sleep":
-            try:
-                sec = float(tokens[1]) if len(tokens) > 1 else 0.2
-                time.sleep(max(0.0, sec))
+            if cmd_name == "sleep":
+                try:
+                    sec = float(tokens[1]) if len(tokens) > 1 else 0.2
+                    time.sleep(max(0.0, sec))
+                    dt = round((time.perf_counter() - t_step) * 1000, 1)
+                    results.append({"step": idx, "cmd": tokens, "ok": True, "output": f"Slept {sec}s", "elapsed_ms": dt})
+                    passed += 1
+                except Exception as exc:
+                    dt = round((time.perf_counter() - t_step) * 1000, 1)
+                    results.append({"step": idx, "cmd": tokens, "ok": False, "error": str(exc), "elapsed_ms": dt})
+                    overall_ok = False
+                    if not continue_on_error:
+                        break
+                continue
+
+            if cmd_name in ("batch", "daemon"):
                 dt = round((time.perf_counter() - t_step) * 1000, 1)
-                results.append({"step": idx, "cmd": tokens, "ok": True, "output": f"Slept {sec}s", "elapsed_ms": dt})
-                passed += 1
-            except Exception as exc:
-                dt = round((time.perf_counter() - t_step) * 1000, 1)
-                results.append({"step": idx, "cmd": tokens, "ok": False, "error": str(exc), "elapsed_ms": dt})
+                results.append(
+                    {
+                        "step": idx,
+                        "cmd": tokens,
+                        "ok": False,
+                        "error": f"Nested '{cmd_name}' command is not allowed inside batch.",
+                        "elapsed_ms": dt,
+                    }
+                )
                 overall_ok = False
                 if not continue_on_error:
                     break
-            continue
+                continue
 
-        if cmd_name in ("batch", "daemon"):
-            dt = round((time.perf_counter() - t_step) * 1000, 1)
-            results.append(
-                {
-                    "step": idx,
-                    "cmd": tokens,
-                    "ok": False,
-                    "error": f"Nested '{cmd_name}' command is not allowed inside batch.",
-                    "elapsed_ms": dt,
-                }
-            )
-            overall_ok = False
-            if not continue_on_error:
-                break
-            continue
-
-        full_argv: list[str] = ["--no-daemon"]
-        if resolved_udid:
-            full_argv.extend(["-u", resolved_udid])
-        if backend and backend != "auto":
-            full_argv.extend(["--backend", backend])
-        if wda_url:
-            full_argv.extend(["--wda-url", wda_url])
-        if bridge_port is not None:
-            full_argv.extend(["--bridge-port", str(bridge_port)])
-        if timeout_scale != 1.0:
-            full_argv.extend(["--timeout-scale", str(timeout_scale)])
-        if step_json:
-            full_argv.append("--json")
-        full_argv.extend(tokens)
-
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
-        step_ok = True
-        error_msg: str | None = None
-
-        try:
-            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                cli_group.main(args=full_argv, prog_name="iap", standalone_mode=False)
-        except click.exceptions.Exit as exc:
-            if exc.exit_code != 0:
-                step_ok = False
-                error_msg = err_buf.getvalue().strip() or f"Exited with code {exc.exit_code}"
-        except SystemExit as exc:
-            code = exc.code if isinstance(exc.code, int) else 1
-            if code != 0:
-                step_ok = False
-                error_msg = err_buf.getvalue().strip() or f"Exited with code {code}"
-        except Exception as exc:
-            step_ok = False
-            error_msg = str(exc)
-
-        dt = round((time.perf_counter() - t_step) * 1000, 1)
-        stdout_text = out_buf.getvalue().strip()
-        entry: dict[str, Any] = {
-            "step": idx,
-            "cmd": tokens,
-            "ok": step_ok,
-            "elapsed_ms": dt,
-        }
-        if stdout_text:
+            full_argv: list[str] = ["--no-daemon"]
+            if resolved_udid:
+                full_argv.extend(["-u", resolved_udid])
+            if backend and backend != "auto":
+                full_argv.extend(["--backend", backend])
+            if wda_url:
+                full_argv.extend(["--wda-url", wda_url])
+            if bridge_port is not None:
+                full_argv.extend(["--bridge-port", str(bridge_port)])
+            if timeout_scale != 1.0:
+                full_argv.extend(["--timeout-scale", str(timeout_scale)])
             if step_json:
-                try:
-                    entry["data"] = json.loads(stdout_text)
-                except json.JSONDecodeError:
-                    entry["output"] = stdout_text
-            else:
-                entry["output"] = stdout_text
-        if error_msg:
-            entry["error"] = error_msg
-        elif err_buf.getvalue().strip():
-            entry["stderr"] = err_buf.getvalue().strip()
+                full_argv.append("--json")
+            full_argv.extend(tokens)
 
-        results.append(entry)
-        if step_ok:
-            passed += 1
-        else:
-            overall_ok = False
-            if not continue_on_error:
-                break
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            step_ok = True
+            error_msg: str | None = None
+
+            try:
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    cli_group.main(args=full_argv, prog_name="iap", standalone_mode=False)
+            except click.exceptions.Exit as exc:
+                if exc.exit_code != 0:
+                    step_ok = False
+                    error_msg = err_buf.getvalue().strip() or f"Exited with code {exc.exit_code}"
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+                if code != 0:
+                    step_ok = False
+                    error_msg = err_buf.getvalue().strip() or f"Exited with code {code}"
+            except Exception as exc:
+                step_ok = False
+                error_msg = str(exc)
+
+            dt = round((time.perf_counter() - t_step) * 1000, 1)
+            stdout_text = out_buf.getvalue().strip()
+            entry: dict[str, Any] = {
+                "step": idx,
+                "cmd": tokens,
+                "ok": step_ok,
+                "elapsed_ms": dt,
+            }
+            if stdout_text:
+                if step_json:
+                    try:
+                        entry["data"] = json.loads(stdout_text)
+                    except json.JSONDecodeError:
+                        entry["output"] = stdout_text
+                else:
+                    entry["output"] = stdout_text
+            if error_msg:
+                entry["error"] = error_msg
+            elif err_buf.getvalue().strip():
+                entry["stderr"] = err_buf.getvalue().strip()
+
+            results.append(entry)
+            if step_ok:
+                passed += 1
+            else:
+                overall_ok = False
+                if not continue_on_error:
+                    break
 
     return {
         "ok": overall_ok,

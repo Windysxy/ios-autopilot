@@ -34,6 +34,8 @@ from ios_autopilot.wda_manager import discover_wda_bundle_id
 # ---------------------------------------------------------------------------
 
 def test_wda_quiescence_bypass_and_auto_restore_before_tree_and_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Opt out of proactive fast touch to verify reactive timeout fallback path too
+    monkeypatch.setenv("IAP_WDA_FAST_INPUT", "0")
     dev = DeviceInfo(udid="PHYS-1", name="iPhone", kind="physical", state="connected")
     wda = WDABackend(dev, base_url="http://127.0.0.1:8100")
     wda._session_id = "sid-1"

@@ -2,6 +2,25 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.4.0] - 2026-12-12
+
+### Performance & Physical-Device WDA Resilience
+- **Eliminated ~1.0–1.2s per-command device discovery overhead (`device.py`, `batch.py`, `entrypoint.py`, `daemon.py`)**:
+  - Added an in-process TTL cache (`IAP_DEVICE_CACHE_TTL_SEC=30`) to `resolve_device()`, automatically invalidated on `sim_boot`/`sim_shutdown`/connection errors and bypassed by `iap devices` & `iap doctor`.
+  - Added UDID-format fast-paths: physical UDIDs (`8-16` / 40-char hex) query only `list_physical_devices()` (skipping `xcrun simctl` ~1,038ms completely); simulator UUIDs (`8-4-4-4-12`) query `list_simulators()` first.
+  - Scoped a single pre-resolved `DeviceInfo` across all steps in `iap batch` instead of re-resolving per step.
+  - Fixed `entrypoint.py` so `iap batch -c "..."` and `iap batch -f script.txt` forward to `iap daemon` even in non-TTY agent subprocesses (only bypassing daemon when actually reading from stdin).
+  - Forwarded all `IAP_*` runtime tuning env vars (`IAP_WDA_FAST_INPUT`, `IAP_WDA_TREE_TIMEOUT`, `IAP_WDA_INPUT_TIMEOUT`, `IAP_WDA_SCREENSHOT_TIMEOUT`, `IAP_PMD3_TUNNEL`, etc.) into `iap daemon`.
+- **Proactive SpringBoard fast-touch default & screen-size anti-hang (`backends/wda.py`)**:
+  - On physical devices, pure coordinate `tap()` and `swipe()` now proactively switch to `com.apple.springboard` by default (opt-out with `IAP_WDA_FAST_INPUT=0`), eliminating first-timeout WDA main-thread wedging on video/animated pages and cutting static tap latency by ~23%; `get_tree()`, `open_app(url)`, and `type_text()` automatically restore `"auto"`.
+  - Initial `_apply_speed_settings()` resets `defaultActiveApplication` to `"auto"` so newly attached clients never inherit a stale session mode.
+  - Increased W3C pointer `tap` pause from `40ms` to `60ms` for reliable touch landing on heavy video frames.
+  - `get_screen_size()` on physical devices now runs in `springboard` mode with a 5s single-attempt timeout and safe fallback so `iap state` / `iap swipe <dir>` never hang on video screens.
+- **Faster WDA `type_text(..., clear=True)` (`backends/wda.py`)**:
+  - Attempts WDA native active-element clear (`GET /element/active` → `POST /element/{id}/clear`) first, falling back to 40 backspaces only if unavailable (~600–900ms faster).
+- **Honest total `elapsed_ms` on semantic `click` (`actions.py`)**:
+  - `action_click()` now reports true end-to-end duration in `elapsed_ms` while preserving `tree_elapsed_ms` and `tap_elapsed_ms` breakdown fields.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

@@ -29,8 +29,18 @@ _FORWARDED_ENV_VARS = (
     "IOS_UDID",
     "IAP_BACKEND",
     "IAP_WDA_URL",
+    "IAP_WDA_FAST_INPUT",
+    "IAP_WDA_TREE_TIMEOUT",
+    "IAP_WDA_INPUT_TIMEOUT",
+    "IAP_WDA_SCREENSHOT_TIMEOUT",
     "IAP_BRIDGE_PORT",
     "IAP_TIMEOUT_SCALE",
+    "IAP_PMD3_TUNNEL",
+    "IAP_PREFER_SIMULATOR",
+    "IAP_DEVICE_CACHE_TTL_SEC",
+    "IAP_CACHE_STALE_SEC",
+    "IAP_AXE_ROTATE_CALLS",
+    "IAP_AXE_SLOW_MS",
 )
 
 
@@ -220,9 +230,14 @@ def _execute_cli_argv(
 
     from .backends import invalidate_backend
     from .cli import cli
+    from .device import invalidate_device_cache
 
+    skip_env = {"IAP_DAEMON_SOCKET", "IAP_NO_DAEMON"}
+    managed_keys = set(_FORWARDED_ENV_VARS) | {
+        k for k in env_overrides.keys() if (k.startswith("IAP_") and k not in skip_env) or k == "IOS_UDID"
+    }
     saved_env: dict[str, str | None] = {}
-    for k in _FORWARDED_ENV_VARS:
+    for k in managed_keys:
         saved_env[k] = os.environ.get(k)
         val = env_overrides.get(k)
         if val is None:
@@ -254,8 +269,9 @@ def _execute_cli_argv(
         exit_code = exc.code if isinstance(exc.code, int) else 1
     except Exception as exc:
         low = str(exc).lower()
-        if any(k in low for k in ("connection", "broken pipe", "eof", "socket", "wda", "axe serve")):
+        if any(k in low for k in ("connection", "broken pipe", "eof", "socket", "wda", "axe serve", "device")):
             invalidate_backend()
+            invalidate_device_cache()
         err_buf.write(f"Error: {exc}\n")
         exit_code = 1
     finally:
