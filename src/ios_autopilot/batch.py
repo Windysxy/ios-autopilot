@@ -21,7 +21,9 @@ from .device import resolve_device, scoped_resolved_device
 
 _POSITIONAL_KEYS = {
     "open": ("target",),
+    "launch": ("target",),
     "terminate": ("bundle_id",),
+    "app-info": ("bundle_id",),
     "key": ("key", "key_name"),
     "swipe": ("direction",),
     "type": ("content", "text"),
@@ -43,6 +45,7 @@ _FLAG_ALIASES = {
     "include_offscreen": "--include-offscreen",
     "include_containers": "--include-containers",
     "top_window": "--top-window",
+    "strict_top_window": "--strict-top-window",
     "force_snap": "--force-snap",
     "max_swipes": "--max-swipes",
     "output_path": "--out",
@@ -51,6 +54,9 @@ _FLAG_ALIASES = {
     "process": "--process",
     "user_only": "--user-only",
     "cold": "--cold",
+    "restart": "--restart",
+    "env": "--env",
+    "key": "--key",
 }
 
 
@@ -114,6 +120,11 @@ def _dict_step_to_argv(step: dict[str, Any]) -> list[str]:
         if isinstance(v, bool):
             if v:
                 argv.append(flag)
+        elif isinstance(v, list):
+            for item in v:
+                argv.extend([flag, str(item)])
+        elif isinstance(v, dict):
+            argv.extend([flag, json.dumps(v, ensure_ascii=False)])
         else:
             argv.extend([flag, str(v)])
     return argv
@@ -266,18 +277,38 @@ def run_batch(
             step_ok = True
             error_msg: str | None = None
 
+            def _extract_failure_msg(code: int) -> str:
+                err_text = err_buf.getvalue().strip()
+                if err_text:
+                    return err_text
+                out_text = out_buf.getvalue().strip()
+                if out_text.startswith("{"):
+                    try:
+                        parsed = json.loads(out_text)
+                        if isinstance(parsed, dict) and parsed.get("error"):
+                            return str(parsed["error"])
+                    except json.JSONDecodeError:
+                        pass
+                return f"Exited with code {code}"
+
             try:
                 with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                    cli_group.main(args=full_argv, prog_name="iap", standalone_mode=False)
+                    ret = cli_group.main(args=full_argv, prog_name="iap", standalone_mode=False)
+                if isinstance(ret, int) and not isinstance(ret, bool) and ret != 0:
+                    step_ok = False
+                    error_msg = _extract_failure_msg(ret)
             except click.exceptions.Exit as exc:
                 if exc.exit_code != 0:
                     step_ok = False
-                    error_msg = err_buf.getvalue().strip() or f"Exited with code {exc.exit_code}"
+                    error_msg = _extract_failure_msg(exc.exit_code)
+            except click.ClickException as exc:
+                step_ok = False
+                error_msg = exc.format_message()
             except SystemExit as exc:
                 code = exc.code if isinstance(exc.code, int) else 1
                 if code != 0:
                     step_ok = False
-                    error_msg = err_buf.getvalue().strip() or f"Exited with code {code}"
+                    error_msg = _extract_failure_msg(code)
             except Exception as exc:
                 step_ok = False
                 error_msg = str(exc)

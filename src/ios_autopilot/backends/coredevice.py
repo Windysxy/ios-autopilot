@@ -254,14 +254,30 @@ class CoreDeviceBackend(IOSBackend):
             )
         return out_path
 
-    def open_app(self, target: str) -> dict[str, Any]:
+    def open_app(
+        self,
+        target: str,
+        env: dict[str, str] | None = None,
+        restart: bool = False,
+    ) -> dict[str, Any]:
         if "://" in target:
             raise BackendError(
                 "Opening URLs directly is not supported in CoreDevice L3. "
                 "Use WDA (`iap wda start`) or the in-app `#if DEBUG` bridge (`iap bridge route`)."
             )
-        res = physical_launch(self.device.udid, target)
+        t0 = time.perf_counter()
+        if restart:
+            try:
+                self.terminate_app(target)
+            except Exception:
+                pass
+            # Avoid `devicectl --terminate-existing` (CoreDeviceError 10004) by waiting cleanly after terminate
+            time.sleep(1.0)
+        res = physical_launch(self.device.udid, target, env=env)
         res["backend"] = self.name
+        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        if restart:
+            res["restarted"] = True
         return res
 
     def terminate_app(self, bundle_id: str) -> dict[str, Any]:

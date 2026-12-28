@@ -259,7 +259,9 @@ def _execute_cli_argv(
 
     try:
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            cli.main(args=run_argv, prog_name="iap", standalone_mode=False)
+            ret = cli.main(args=run_argv, prog_name="iap", standalone_mode=False)
+        if isinstance(ret, int) and not isinstance(ret, bool) and ret != 0:
+            exit_code = ret
     except click.exceptions.Exit as exc:
         exit_code = exc.exit_code
     except click.ClickException as exc:

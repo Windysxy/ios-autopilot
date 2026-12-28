@@ -35,29 +35,47 @@ Use `iap` (`ios-autopilot`) to inspect UI trees, tap/type/swipe, manage simulato
    iap batch -u <UDID> -c "open --cold com.apple.Preferences; wait --label General; click --label General; tree -i"
    ```
 
-## 3. Core Operating Rules
+## 3. Agent Speed & Architecture Rules (Real-Device Verified)
+
+Real-device telemetry shows heavy-reasoning model thinking accounts for **76%–83%** of wall-clock automation time (not device latency). Follow these three rules to cut end-to-end duration by ~5×:
+
+1. **Parent-Agent Decision + Fast-Subagent Hand-Eye Loop**:
+   - Keep the long-context parent conversation focused on code analysis, test planning, and root-cause debugging.
+   - Delegate repetitive UI execution loops (`iap` actions → `tree`/`snap` → visual verification → teardown) to a clean, short-context fast-model subagent (use `flash` tier — NOT overly weak `flash_lite`).
+   - Enforce a **3-failure circuit breaker** on delegated subagents: if the exact same step fails **3 times in a row**, stop immediately and report back to the parent agent with the latest `tree`/`snap`/error instead of burning turns. (Real-device benchmark: single-turn thinking drops from ~22s to ~3.6s, ~5× faster end-to-end, with 0 screenshot bloat in the parent context.)
+2. **Static Pages Prefer `iap tree -i`, Avoid Unnecessary Screenshots**:
+   - On lightweight static pages (~200 nodes), `iap tree -i` completes in ~0.5s and returns text directly in the same turn — eliminating the `snap` + next-turn `read_file` round-trip (each avoided round-trip saves **15–25s**).
+   - Take screenshots only on video/live feeds, opaque custom popups/canvases, massive unfiltered lists, or explicit visual QA. When reading screenshots, default to `MediaResolution="low"` and only escalate to `"medium"` for dense small text.
+3. **Batch Deterministic Chains Inside ~10s Windows**:
+   - Merge fixed navigation, setup, and cleanup sequences into a single `iap batch -c "..."` (or single shell command) controlled within ~10s, capturing at most 1 screenshot at branch/assertion screens to minimize multi-turn round-trips and background async waits.
+
+## 4. Core Operating Rules
 
 1. **Escalation chain — `tree -i` → `tree --max 300` → `snap --som`**:
    - Start with `iap tree -i` (or `iap observe -i`).
    - If `tree -i` returns 0 elements or misses custom UIKit list cells/action sheets (often exposed as `StaticText` or labeled `Group` without `.button` traits), **do NOT jump straight to screenshots** — run `iap tree --max 300` (without `-i`) first!
    - Only fall back to `iap snap --som` when the full non-`-i` tree still lacks the controls you need (games, WebViews, custom Canvas), or when verifying visual styling.
-2. **Dynamic video / live-feed / continuous-animation pages (WDA anti-hang rule)**:
-   - On physical devices, calling `iap tree` / `iap observe` directly on a playing video feed or continuously animating screen can block WDA's main thread.
-   - Coordinate `iap click --xy` and `iap swipe` proactively use SpringBoard fast-touch mode by default on physical devices (opt-out with `IAP_WDA_FAST_INPUT=0`), so they never trigger the first-tap quiescence hang. Use `iap snap` (auto-falls back to DVT screenshot if WDA is blocked) + `iap click --xy X,Y` to leave the dynamic screen first, confirm you are on a static page, and then call `iap tree`.
+2. **Dynamic video / live-feed / continuous-animation & massive-list pages (WDA anti-hang rule)**:
+   - On physical devices, calling `iap tree` / `iap observe` or semantic `iap click --label` directly on a playing video feed, continuously animating screen, or unfiltered multi-thousand-row list can trigger WDA `GET /source` 12s timeouts.
+   - Coordinate `iap click --xy` and `iap swipe` proactively use SpringBoard fast-touch mode by default on physical devices (opt-out with `IAP_WDA_FAST_INPUT=0`), so they never trigger the first-tap quiescence hang. Filter large lists first, or use `iap snap` (auto-falls back to DVT screenshot if WDA is blocked) + `iap click --xy X,Y` to navigate to a static screen before calling `iap tree`.
    - If WDA ever becomes unresponsive after a heavy animation page, recover cleanly with `iap wda restart`.
 3. **Custom modals (`UIModalPresentationCustom`) & multi-window assertions**:
-   - On iOS, custom modals and bottom sheets keep the underlying page's views alive in the accessibility tree!
-   - Use `--top-window` (`iap tree --top-window`, `iap click --top-window`) to isolate the frontmost sheet/modal.
+   - On iOS, custom modals and bottom sheets keep the underlying page's views alive in the accessibility tree, while debug builds often add floating FPS/debug `UIWindow` overlays.
+   - `--top-window` (`iap tree --top-window`, `iap click --top-window`) automatically skips thin floating debug/HUD overlay windows and `iap click --top-window` falls back to all windows (`top_window_fallback=True`) if the top window has 0 matches. Use `--strict-top-window` when you strictly want to reject clicks outside the frontmost window.
    - To assert a modal/sheet has closed, **always use `iap wait --label/--id "<unique modal control>" --gone`** — never assert that an underlying background button exists (it was already in the tree while the modal was open!).
-4. **Use `#if DEBUG` Bridge whenever the app exposes one**:
+4. **Launch with environment variables & inspect installed app metadata**:
+   - Use `iap open --env '{"MOCK":"1"}' --restart <bundle_id>` (alias `iap launch`) to cleanly cold-launch with injected environment variables on both physical iOS 17+ (`devicectl`, works on both dev-signed and enterprise `get-task-allow=false` builds; safely performs `terminate -> sleep(1.0) -> launch` without `--terminate-existing`) and Simulators (`simctl` with automatic `SIMCTL_CHILD_` prefix).
+   - Use `iap app-info <bundle_id> [--key LSApplicationQueriesSchemes]` to inspect version, Entitlements (`get-task-allow`, `AppIdentifierPrefix`), and Info.plist keys (with 0-based list indices) in <1s without extracting the IPA.
+5. **Use `#if DEBUG` Bridge whenever the app exposes one**:
    - Check `iap bridge ping`. If reachable, jump directly to deep screens with `iap bridge route <path>` and assert app state with `iap bridge state` (~10ms).
-5. **Never hardcode `sleep` for page transitions**:
+6. **Never hardcode `sleep` for page transitions**:
    - Always use conditional polling: `iap wait --label "Tokyo" --timeout 10` or `iap click --label "Japan" --wait 5`.
    - On slow hardware or CI, pass `--slow` (2x timeout) or `--timeout-scale 2.5`.
-6. **Two-failure stop-loss rule (never loop blindly)**:
-   - If the exact same UI action fails **2 times in a row**, STOP retrying it blindly. Immediately switch to diagnosis: run `iap tree --max 300` or `iap snap --som`, inspect logs (`iap syslog --process <App>`), check `iap crash latest` (to see if the app crashed or was killed by Jetsam OOM), or recover WDA/daemon (`iap wda restart` / `iap daemon restart`).
+7. **Stop-loss & circuit-breaker rule (never loop blindly)**:
+   - If the exact same UI action fails **2 times in a row**, STOP retrying blindly and switch to diagnosis (`iap tree --max 300`, `iap snap --som`, `iap syslog --process <App>`, `iap crash latest`, or `iap wda restart` / `iap daemon restart`).
+   - In delegated fast-subagent loops, **3 failures on the same step triggers an immediate stop** and structured report back to the parent agent.
 
-## 4. Physical WDA Operations & Session Cleanup
+## 5. Physical WDA Operations & Session Cleanup
 
 1. **Physical WDA prerequisites**:
    - On iPhone: enable `Settings -> Developer -> Enable UI Automation`.
@@ -69,20 +87,21 @@ Use `iap` (`ios-autopilot`) to inspect UI trees, tap/type/swipe, manage simulato
    - If you started physical WDA or USB port forwarding: `iap wda stop`
    - If you booted a temporary Simulator just for this task: `iap sim shutdown <UDID>` (do NOT shut down a Simulator that was already booted before your session!).
 
-## 5. Common iOS Pitfalls Quick Reference
+## 6. Common iOS Pitfalls Quick Reference
 
 - **Duplicate URL Scheme conflict**: If two installed apps register the same custom URL scheme, `iap open myapp://...` may open the wrong app; use `iap apps --filter <name>` to verify installed bundles and launch by explicit bundle ID or use `iap bridge route`.
 - **Overwrite install signing conflict (`MismatchedApplicationIdentifierEntitlement`)**: Installing a build signed with a different Apple Team over an existing copy fails; uninstall the old copy first before re-installing.
 - **Simulator non-ASCII paste limitation**: `iap type` pastes Chinese/Unicode on Simulators via `simctl pbcopy` + `Cmd+V` and verifies the result; if it warns `UNVERIFIED`, enable Simulator menu `I/O -> Keyboard -> Connect Hardware Keyboard` or test with ASCII / physical WDA.
 - **Jetsam OOM vs real App Crash**: Leaving several heavy apps resident on a physical iPhone can trigger silent background kills; run `iap crash ls` / `iap crash latest` to distinguish `jetsam_oom` from a real `app_crash`.
 
-## 6. Quick Command Reference
+## 7. Quick Command Reference
 
 ```bash
 # Environment, devices & apps
 iap doctor
 iap devices [--all]
 iap apps --filter "Settings" [--user-only]
+iap app-info com.example.app [--key LSApplicationQueriesSchemes]
 iap prep
 
 # Physical WDA lifecycle & crash inspection
@@ -90,8 +109,9 @@ iap wda start / status / restart / stop
 iap crash ls [--limit 20] [--process MyApp]
 iap crash latest [--process MyApp]
 
-# App lifecycle
-iap open com.apple.Preferences [--cold]
+# App lifecycle (alias: `iap launch`)
+iap open com.apple.Preferences [--cold] [--restart] [--env '{"API_ENV":"staging"}']
+iap launch com.example.app --restart --env '{"MOCK":"1"}'
 iap terminate com.apple.Preferences
 iap install path/to/App.app
 
@@ -112,7 +132,7 @@ iap syslog --process MyApp --duration 3 --lines 60
 # Interaction
 iap click --index 3
 iap click --label "General" --wait 5
-iap click --label "Confirm" --top-window
+iap click --label "Confirm" --top-window [--strict-top-window]
 iap click --id "search_field"
 iap click --xy 200,420
 iap type "Japan" --label "Search" --clear

@@ -7,6 +7,7 @@ import contextvars
 import http.client
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -14,11 +15,13 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from .models import DeviceInfo
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PHYS_UDID_RE = re.compile(r"^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})$")
 _SIM_UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 
@@ -117,6 +120,7 @@ def run_cmd(
     cmd: list[str],
     timeout: float = 30.0,
     check: bool = False,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess safely and capture UTF-8 text output."""
     try:
@@ -126,6 +130,7 @@ def run_cmd(
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
     except FileNotFoundError as exc:
         raise DeviceError(f"Command not found: {cmd[0]}") from exc
@@ -435,10 +440,24 @@ def sim_install(udid: str, app_path: str) -> dict[str, Any]:
     return {"ok": True, "udid": udid, "installed": path}
 
 
-def sim_launch(udid: str, bundle_id: str, args: list[str] | None = None) -> dict[str, Any]:
+def sim_launch(
+    udid: str,
+    bundle_id: str,
+    args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     cmd = ["xcrun", "simctl", "launch", udid, bundle_id, *(args or [])]
-    proc = run_cmd(cmd, timeout=30.0, check=True)
-    return {"ok": True, "udid": udid, "bundle_id": bundle_id, "output": proc.stdout.strip()}
+    launch_env: dict[str, str] | None = None
+    if env:
+        launch_env = os.environ.copy()
+        for k, v in env.items():
+            prefixed = k if k.startswith("SIMCTL_CHILD_") else f"SIMCTL_CHILD_{k}"
+            launch_env[prefixed] = str(v)
+    proc = run_cmd(cmd, timeout=30.0, check=True, env=launch_env)
+    res: dict[str, Any] = {"ok": True, "udid": udid, "bundle_id": bundle_id, "output": proc.stdout.strip()}
+    if env:
+        res["env_keys"] = sorted(env.keys())
+    return res
 
 
 def sim_terminate(udid: str, bundle_id: str) -> dict[str, Any]:
@@ -584,8 +603,46 @@ def physical_terminate(udid: str, bundle_id: str) -> dict[str, Any]:
     }
 
 
-def physical_launch(udid: str, bundle_id: str) -> dict[str, Any]:
+def physical_launch(
+    udid: str,
+    bundle_id: str,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     xcrun = find_executable("xcrun")
+    if env:
+        if not xcrun:
+            raise DeviceError(
+                "`xcrun devicectl` is required to launch an app with `--env` on a physical iOS device."
+            )
+        env_payload = json.dumps({str(k): str(v) for k, v in env.items()}, ensure_ascii=False)
+        proc = run_cmd(
+            [
+                xcrun,
+                "devicectl",
+                "device",
+                "process",
+                "launch",
+                "--device",
+                udid,
+                "--environment-variables",
+                env_payload,
+                bundle_id,
+            ],
+            timeout=30.0,
+        )
+        if proc.returncode == 0:
+            return {
+                "ok": True,
+                "udid": udid,
+                "bundle_id": bundle_id,
+                "via": "devicectl",
+                "env_keys": sorted(env.keys()),
+            }
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise DeviceError(
+            f"Could not launch '{bundle_id}' with --env on physical device {udid} via devicectl: {err}"
+        )
+
     if xcrun:
         proc = run_cmd([xcrun, "devicectl", "device", "process", "launch", "--device", udid, bundle_id], timeout=30.0)
         if proc.returncode == 0:
@@ -829,8 +886,14 @@ def list_apps(
             pmd3 = pymobiledevice3_cmd()
             if not pmd3:
                 raise DeviceError("Unable to list physical device apps: neither `devicectl` nor `pymobiledevice3` succeeded.")
-            proc = run_cmd([*pmd3, "apps", "list", "--udid", device.udid, "--no-color"], timeout=30.0, check=True)
-            raw = json.loads(proc.stdout)
+            no_color_env = {**os.environ, "NO_COLOR": "1"}
+            proc = run_cmd(
+                [*pmd3, "apps", "list", "--udid", device.udid],
+                timeout=30.0,
+                check=True,
+                env=no_color_env,
+            )
+            raw = json.loads(_ANSI_RE.sub("", proc.stdout))
             for bid, meta in (raw if isinstance(raw, dict) else {}).items():
                 if not isinstance(meta, dict):
                     continue
@@ -852,3 +915,162 @@ def list_apps(
 
     apps.sort(key=lambda a: (0 if a["type"].lower() == "user" else 1, a["bundle_id"].lower()))
     return apps
+
+
+def _json_safe(val: Any) -> Any:
+    if isinstance(val, (str, int, float, bool)) or val is None:
+        return val
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, list):
+        return [_json_safe(v) for v in val]
+    if isinstance(val, dict):
+        return {str(k): _json_safe(v) for k, v in val.items()}
+    return str(val)
+
+
+def _format_key_lookup(meta: dict[str, Any], entitlements: dict[str, Any], key: str) -> dict[str, Any]:
+    source = "info_plist"
+    if key in meta:
+        val = meta[key]
+    elif key in entitlements:
+        val = entitlements[key]
+        source = "entitlements"
+    else:
+        return {"found": False, "value": None}
+
+    safe_val = _json_safe(val)
+    if isinstance(safe_val, list):
+        return {
+            "found": True,
+            "source": source,
+            "type": "list",
+            "count": len(safe_val),
+            "items": [{"index": i, "value": item} for i, item in enumerate(safe_val)],
+            "value": safe_val,
+        }
+    return {
+        "found": True,
+        "source": source,
+        "type": type(safe_val).__name__,
+        "value": safe_val,
+    }
+
+
+def _pmd3_apps_list_raw(udid: str, app_type: str = "User") -> dict[str, Any]:
+    pmd3 = pymobiledevice3_cmd()
+    if not pmd3:
+        raise DeviceError(
+            "`pymobiledevice3` is required for `iap app-info` on physical devices. "
+            "Install with `pip install 'ios-autopilot[device]'` or `uv tool install pymobiledevice3`."
+        )
+    no_color_env = {**os.environ, "NO_COLOR": "1"}
+    proc = run_cmd(
+        [*pmd3, "apps", "list", "--udid", udid, "-t", app_type],
+        timeout=25.0,
+        check=True,
+        env=no_color_env,
+    )
+    cleaned = _ANSI_RE.sub("", proc.stdout).strip()
+    if not cleaned:
+        raise DeviceError(f"`pymobiledevice3 apps list` returned empty output for device {udid}.")
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise DeviceError(f"Failed to parse `pymobiledevice3 apps list` JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise DeviceError("Unexpected non-dict JSON from `pymobiledevice3 apps list`.")
+    return parsed
+
+
+def _sim_read_app_metadata(udid: str, bundle_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    app_dir = Path(sim_get_app_container(udid, bundle_id, container="app"))
+    plist_path = app_dir / "Info.plist"
+    if not plist_path.is_file():
+        raise DeviceError(f"Info.plist not found in Simulator app container: {plist_path}")
+    meta = plistlib.loads(plist_path.read_bytes())
+    if not isinstance(meta, dict):
+        meta = {}
+    meta.setdefault("CFBundleIdentifier", bundle_id)
+    meta.setdefault("Path", str(app_dir))
+    meta.setdefault("ApplicationType", "User")
+
+    entitlements: dict[str, Any] = {}
+    codesign = find_executable("codesign") or "/usr/bin/codesign"
+    if os.path.isfile(codesign):
+        proc = run_cmd([codesign, "-d", "--entitlements", "-", "--xml", str(app_dir)], timeout=10.0)
+        if proc.returncode == 0 and proc.stdout.strip():
+            xml_start = proc.stdout.find("<?xml")
+            if xml_start != -1:
+                try:
+                    ent_obj = plistlib.loads(proc.stdout[xml_start:].encode("utf-8"))
+                    if isinstance(ent_obj, dict):
+                        entitlements = ent_obj
+                except Exception:
+                    pass
+    return meta, entitlements
+
+
+def get_app_info(
+    device: DeviceInfo,
+    bundle_id: str,
+    keys: list[str] | None = None,
+    app_type: str = "User",
+) -> dict[str, Any]:
+    """Read installed app metadata, Entitlements, and Info.plist keys (<1s via pymobiledevice3)."""
+    t0 = time.perf_counter()
+    if device.kind == "simulator":
+        meta, entitlements = _sim_read_app_metadata(device.udid, bundle_id)
+        via = "simctl+plistlib"
+    else:
+        raw_apps = _pmd3_apps_list_raw(device.udid, app_type=app_type)
+        meta = raw_apps.get(bundle_id)
+        if not isinstance(meta, dict) and app_type.lower() == "user":
+            raw_any = _pmd3_apps_list_raw(device.udid, app_type="Any")
+            meta = raw_any.get(bundle_id)
+        if not isinstance(meta, dict):
+            raise DeviceError(f"App '{bundle_id}' is not installed on {device.name} ({device.udid}).")
+        ent_raw = meta.get("Entitlements")
+        entitlements = ent_raw if isinstance(ent_raw, dict) else {}
+        via = "pymobiledevice3"
+
+    safe_ent = _json_safe(entitlements)
+    app_identifier = safe_ent.get("application-identifier")
+    team_id = safe_ent.get("com.apple.developer.team-identifier")
+    prefix = meta.get("AppIdentifierPrefix")
+    if not prefix and isinstance(app_identifier, str) and "." in app_identifier:
+        prefix = app_identifier.split(".", 1)[0] + "."
+    elif not prefix and isinstance(team_id, str) and team_id:
+        prefix = f"{team_id}."
+
+    signing: dict[str, Any] = {
+        "get_task_allow": safe_ent.get("get-task-allow"),
+        "app_identifier_prefix": _json_safe(prefix),
+        "application_identifier": app_identifier,
+        "team_identifier": team_id,
+    }
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "udid": device.udid,
+        "device": device.name,
+        "kind": device.kind,
+        "via": via,
+        "bundle_id": str(meta.get("CFBundleIdentifier") or bundle_id),
+        "name": str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or ""),
+        "version": str(meta.get("CFBundleShortVersionString") or ""),
+        "build": str(meta.get("CFBundleVersion") or ""),
+        "type": str(meta.get("ApplicationType") or "Unknown"),
+        "minimum_os_version": str(meta.get("MinimumOSVersion") or ""),
+        "path": str(meta.get("Path") or ""),
+        "signing": signing,
+        "entitlements": safe_ent,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+    if keys:
+        result["keys"] = {k: _format_key_lookup(meta, entitlements, k) for k in keys}
+
+    return result

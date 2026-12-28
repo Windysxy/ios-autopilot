@@ -156,16 +156,17 @@ iap bridge reset
 | `iap doctor` | 只读体检：检查 Xcode、AXe、pymobiledevice3、`DevToolsSecurity`、`tunneld`、模拟器、真机、WDA 和 Debug Bridge 状态 |
 | `iap devices [--all]` | 列出当前活跃（或全部）模拟器和真机，并标注自动选中的 `(default)` 设备 |
 | `iap apps [--filter ...]` | 列出模拟器或真机上已安装 App 的 Bundle ID、名称与版本（支持 `--user-only`） |
+| `iap app-info <bundle_id> [--key ...]` | 1 秒内直读真机或模拟器已装 App 的版本号、签名权限（`get-task-allow`、`AppIdentifierPrefix`）及指定 `Info.plist` 字段（如 `--key LSApplicationQueriesSchemes` 带 0 起始索引） |
 | `iap prep` | 物理机显示开发者模式开关并挂载 DDI；模拟器自动开机 |
-| `iap tree [-i] [--top-window]` | 拉取并裁剪当前页面控件树，过滤纯布局容器、隐藏/屏幕外和 SwiftUI 负坐标幽灵节点 |
-| `iap observe [-i]` | 拉取控件树；自定义 UIKit 列表若 `-i` 返回 0 个交互角色则自动回退文本树，真正盲区才补轻量 SoM 截图 |
-| `iap click --index/--label/--id/--xy` | 全量树匹配（不受 120 显示上限截断），支持 `--top-window`、`--wait`、多命中提示与缓存过期告警 |
+| `iap tree [-i] [--top-window]` | 拉取并裁剪当前页面控件树，过滤纯布局容器、隐藏/屏幕外节点和 SwiftUI 负坐标残影；`--top-window` 会自动跳过 FPS/调试悬浮窗 |
+| `iap observe [-i]` | 拉取控件树；自定义 UIKit 列表若 `-i` 返回 0 个可交互控件则自动回退完整文本树，真正盲区才补轻量 SoM 截图 |
+| `iap click --index/--label/--id/--xy` | 全量树匹配（不受 120 显示上限截断），支持 `--top-window`（0 命中自动回退全窗口）、`--strict-top-window`、`--wait`、多命中提示与缓存过期告警 |
 | `iap type "文字" [--clear]` | 输入英文或中文（模拟器非 ASCII 粘贴后自动校验是否生效，失败会明确告警而非静默成功） |
 | `iap swipe up/down/left/right` | 滑动屏幕，也支持 `--from X,Y --to X,Y` |
-| `iap scroll-to --label "..." [--click]` | 边滚动边全量查树，到底自动停止，找到后可选直接点击 |
+| `iap scroll-to --label "..." [--click]` | 边滚动边全量查树（自动过滤屏幕外缓存行），到底自动停止；带 `--click` 若目标停在顶部状态栏或底部边缘，自动先居中微调再点 |
 | `iap wait --label "..." [--gone]` | 条件轮询等待元素出现或消失（支持 `--slow` / `--timeout-scale`，不会覆盖 `--index` 缓存） |
 | `iap snap [--som] [-o path.jpg]` | 截一张轻量 JPEG 图，加 `--som` 自动叠加 `#N` 编号框 |
-| `iap open <bundle_id_or_url> [--cold]` | 启动指定 App（加 `--cold` 先强杀再冷启）或打开 Deep Link |
+| `iap open <bundle_id_or_url> [--cold] [--restart] [--env '<json>']` | 启动指定 App（别名 `iap launch`）或打开 Deep Link；支持 `--env` 注入启动环境变量，`--restart` 先强杀等待 1 秒再冷启，避开 `devicectl --terminate-existing` 偶发报错 |
 | `iap terminate <bundle_id>` | 跨端统一强杀 App（模拟器走 `simctl`，真机走 WDA / `devicectl`） |
 | `iap wda start/status/restart/stop` | 托管真机 WDA 生命周期（自动清理残留进程 → `dvt xcuitest` 拉起 → `usbmux` 转发 8100） |
 | `iap crash ls/latest [--process Name]` | 查看真机崩溃报告，自动区分真实 App Crash 与系统 Jetsam OOM |

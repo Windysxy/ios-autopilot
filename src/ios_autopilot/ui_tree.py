@@ -190,10 +190,115 @@ def _detect_blind_spots(
     return warnings
 
 
+def _window_metrics(
+    els: list[UIElement],
+    win_frame: Bounds | None,
+    screen_area: int,
+) -> dict[str, Any]:
+    vis = [el for el in els if el.visible] or els
+    interactive_count = sum(1 for el in vis if el.interactive)
+    has_modal_role = any(
+        el.role in ("Alert", "Sheet", "Dialog", "PopUpButton", "Keyboard")
+        for el in vis
+    )
+    elements_area = 0
+    for el in vis:
+        if el.bounds and el.bounds.width > 0 and el.bounds.height > 0:
+            area = el.bounds.width * el.bounds.height
+            if screen_area > 0:
+                area = min(area, screen_area)
+            elements_area += area
+    win_area = (
+        win_frame.width * win_frame.height
+        if win_frame and win_frame.width > 0 and win_frame.height > 0
+        else 0
+    )
+    return {
+        "count": len(vis),
+        "interactive": interactive_count,
+        "has_modal_role": has_modal_role,
+        "elements_area": elements_area,
+        "win_area": win_area,
+    }
+
+
+def _select_top_window_id(
+    candidates: list[UIElement],
+    window_ids: list[int],
+    screen_width: int = 0,
+    screen_height: int = 0,
+    window_frames: dict[int, Bounds] | None = None,
+) -> int:
+    """Pick the frontmost substantive Window, skipping thin floating debug/HUD overlays."""
+    frames = window_frames or {}
+    screen_area = screen_width * screen_height if screen_width > 0 and screen_height > 0 else 0
+    if screen_area <= 0 and frames:
+        screen_area = max((f.width * f.height for f in frames.values() if f.width > 0 and f.height > 0), default=0)
+
+    by_win: dict[int, list[UIElement]] = {wid: [] for wid in window_ids}
+    for el in candidates:
+        if el.window_index in by_win:
+            by_win[el.window_index].append(el)
+
+    metrics = {
+        wid: _window_metrics(by_win[wid], frames.get(wid), screen_area)
+        for wid in window_ids
+    }
+
+    for wid in reversed(window_ids):
+        lower = [w for w in window_ids if w < wid]
+        if not lower:
+            return wid
+        m = metrics[wid]
+        if m["has_modal_role"]:
+            return wid
+
+        max_lower_count = max(metrics[lw]["count"] for lw in lower)
+        max_lower_interactive = max(metrics[lw]["interactive"] for lw in lower)
+        max_lower_el_area = max(metrics[lw]["elements_area"] for lw in lower)
+        max_lower_win_area = max(metrics[lw]["win_area"] for lw in lower)
+
+        # 1. Small floating UIWindow frame (FPS pill, debug badge bar, status bar)
+        is_small_frame_overlay = (
+            screen_area > 0
+            and 0 < m["win_area"] < 0.15 * screen_area
+            and (
+                max_lower_win_area >= 0.30 * screen_area
+                or max_lower_interactive > m["interactive"]
+                or max_lower_count > m["count"]
+            )
+        )
+        # 2. Pure non-interactive HUD/badge overlay with <= 3 elements
+        is_noninteractive_hud = (
+            m["interactive"] == 0
+            and m["count"] <= 3
+            and (max_lower_interactive > 0 or max_lower_count > m["count"])
+        )
+        # 3. Transparent full-screen debug window holding only 1-2 tiny floating widgets (< 2.5% screen area)
+        is_tiny_floating_widget = (
+            m["count"] <= 2
+            and screen_area > 0
+            and m["elements_area"] < 0.025 * screen_area
+            and (
+                max_lower_count >= 4
+                or (max_lower_interactive >= 2 and max_lower_el_area >= 0.04 * screen_area)
+            )
+        )
+
+        if is_small_frame_overlay or is_noninteractive_hud or is_tiny_floating_widget:
+            continue
+        return wid
+
+    return window_ids[-1]
+
+
 def _finalize_elements(
     candidates: list[UIElement],
     top_window: bool,
     max_elements: int,
+    screen_width: int = 0,
+    screen_height: int = 0,
+    window_frames: dict[int, Bounds] | None = None,
 ) -> tuple[list[UIElement], int, bool, int]:
     """Apply optional --top-window filtering, visibility sorting, truncation, and 1-based indexing."""
     window_ids = sorted({el.window_index for el in candidates})
@@ -201,7 +306,13 @@ def _finalize_elements(
 
     filtered = candidates
     if top_window and len(window_ids) > 1:
-        top_wid = window_ids[-1]
+        top_wid = _select_top_window_id(
+            candidates,
+            window_ids,
+            screen_width=screen_width,
+            screen_height=screen_height,
+            window_frames=window_frames,
+        )
         filtered = [el for el in candidates if el.window_index == top_wid]
 
     # Prefer explicitly visible elements ahead of hidden/alpha=0 ones while preserving relative order
@@ -268,6 +379,7 @@ def parse_wda_xml(
     ghost_count = 0
     visible_static_text_count = 0
     next_window_idx = 0
+    window_frames: dict[int, Bounds] = {}
 
     def _walk(node: ET.Element, current_window: int) -> None:
         nonlocal total_raw, ghost_count, visible_static_text_count, next_window_idx
@@ -278,6 +390,12 @@ def parse_wda_xml(
         if role == "Window":
             next_window_idx += 1
             win_idx = next_window_idx
+            window_frames[win_idx] = Bounds(
+                x=_to_int(node.attrib.get("x"), 0),
+                y=_to_int(node.attrib.get("y"), 0),
+                width=_to_int(node.attrib.get("width"), 0),
+                height=_to_int(node.attrib.get("height"), 0),
+            )
             for child in node:
                 _walk(child, win_idx)
             return
@@ -353,7 +471,12 @@ def parse_wda_xml(
     _walk(root, 0)
 
     elements, total_visible, truncated, window_count = _finalize_elements(
-        candidates, top_window=top_window, max_elements=max_elements
+        candidates,
+        top_window=top_window,
+        max_elements=max_elements,
+        screen_width=screen_width,
+        screen_height=screen_height,
+        window_frames=window_frames,
     )
     warnings = _detect_blind_spots(
         elements,
@@ -442,6 +565,7 @@ def parse_axe_json(
     ghost_count = 0
     visible_static_text_count = 0
     next_window_idx = 0
+    window_frames: dict[int, Bounds] = {}
 
     # Iterative DFS carrying (node, window_index)
     stack: list[tuple[dict[str, Any], int]] = [(r, 0) for r in reversed(roots)]
@@ -457,6 +581,13 @@ def parse_axe_json(
         if role == "Window":
             next_window_idx += 1
             win_idx = next_window_idx
+            wframe = node.get("frame") or {}
+            window_frames[win_idx] = Bounds(
+                x=_to_int(wframe.get("x"), 0),
+                y=_to_int(wframe.get("y"), 0),
+                width=_to_int(wframe.get("width"), 0),
+                height=_to_int(wframe.get("height"), 0),
+            )
 
         if children:
             for child in reversed(children):
@@ -522,7 +653,12 @@ def parse_axe_json(
         )
 
     elements, total_visible, truncated, window_count = _finalize_elements(
-        candidates, top_window=top_window, max_elements=max_elements
+        candidates,
+        top_window=top_window,
+        max_elements=max_elements,
+        screen_width=screen_width,
+        screen_height=screen_height,
+        window_frames=window_frames,
     )
     warnings = _detect_blind_spots(
         elements,

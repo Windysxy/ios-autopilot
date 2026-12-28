@@ -16,6 +16,7 @@ from .device import (
     crash_latest,
     crash_list,
     find_executable,
+    get_app_info,
     list_apps,
     physical_install,
     physical_terminate,
@@ -268,6 +269,32 @@ def action_observe(
     return result
 
 
+def _is_in_visible_viewport(el: UIElement, screen_w: int, screen_h: int) -> bool:
+    """Return True if an element is visible and its center lies inside the active viewport."""
+    if not el.visible:
+        return False
+    if el.bounds is None:
+        return True
+    b = el.bounds
+    if b.width <= 0 or b.height <= 0:
+        return False
+    cx, cy = b.center
+    if screen_w > 0 and (cx < 0 or cx >= screen_w):
+        return False
+    if screen_h > 0 and (cy < 0 or cy >= screen_h):
+        return False
+    return True
+
+
+def _with_large_list_timeout_hint(exc: BackendError) -> BackendError:
+    msg = str(exc)
+    low = msg.lower()
+    hint = "超大列表或视频流请先筛选或改用 --xy"
+    if ("timed out" in low or "get /source" in low) and hint not in msg:
+        return BackendError(f"{msg} ({hint})")
+    return exc
+
+
 def action_click(
     device: DeviceInfo,
     backend_pref: str = "auto",
@@ -280,6 +307,7 @@ def action_click(
     instance: int = 0,
     clickable_only: bool = False,
     top_window: bool = False,
+    strict_top_window: bool = False,
     wait_timeout: float = 0.0,
     timeout_scale: float = 1.0,
 ) -> dict[str, Any]:
@@ -317,13 +345,21 @@ def action_click(
     if not label and not identifier:
         raise ValueError("Specify one of --index, --label/--text, --id, or --xy.")
 
+    use_top_window = bool(top_window or strict_top_window)
+
+    def _fetch_tree(use_top: bool):
+        try:
+            return be.get_tree(interactive_only=False, top_window=use_top, max_elements=0)
+        except BackendError as exc:
+            raise _with_large_list_timeout_hint(exc) from exc
+
     deadline = time.perf_counter() + max(0.0, wait_timeout) * max(0.1, timeout_scale)
     tree_elapsed_ms = 0.0
     while True:
         # Full scan (`max_elements=0`) so bottom TabBars/Sheets are never truncated,
         # and DO NOT overwrite the user's `--index` cache from explicit `tree`/`observe`.
         t_tree = time.perf_counter()
-        snap = be.get_tree(interactive_only=False, top_window=top_window, max_elements=0)
+        snap = _fetch_tree(use_top_window)
         tree_elapsed_ms += (time.perf_counter() - t_tree) * 1000.0
         matches = _match_elements(
             snap.elements,
@@ -332,6 +368,21 @@ def action_click(
             exact=exact,
             clickable_only=clickable_only,
         )
+        used_top_window_fallback = False
+        if not matches and use_top_window and not strict_top_window and snap.window_count > 1:
+            t_fb = time.perf_counter()
+            fb_snap = _fetch_tree(False)
+            tree_elapsed_ms += (time.perf_counter() - t_fb) * 1000.0
+            matches = _match_elements(
+                fb_snap.elements,
+                label=label,
+                identifier=identifier,
+                exact=exact,
+                clickable_only=clickable_only,
+            )
+            if matches:
+                used_top_window_fallback = True
+
         if matches:
             picked_idx = min(max(0, instance), len(matches) - 1)
             chosen = matches[picked_idx]
@@ -347,6 +398,8 @@ def action_click(
             res["target"] = chosen.to_dict()
             res["match_count"] = len(matches)
             res["picked_instance"] = picked_idx
+            if used_top_window_fallback:
+                res["top_window_fallback"] = True
             return res
 
         if time.perf_counter() >= deadline:
@@ -435,7 +488,14 @@ def action_scroll_to(
     for step in range(max_swipes + 1):
         # Full scan (`max_elements=0`) without clobbering user's `--index` cache
         snap = be.get_tree(interactive_only=False, max_elements=0)
-        matches = _match_elements(snap.elements, label=label, identifier=identifier)
+        screen_w = snap.screen_width
+        screen_h = snap.screen_height
+        if screen_w <= 0 or screen_h <= 0:
+            screen_w, screen_h = be.get_screen_size()
+
+        # Filter out preloaded/cached off-screen cells whose center lies outside the visible viewport
+        visible_elements = [el for el in snap.elements if _is_in_visible_viewport(el, screen_w, screen_h)]
+        matches = _match_elements(visible_elements, label=label, identifier=identifier)
         if matches:
             chosen = matches[0]
             res: dict[str, Any] = {
@@ -446,11 +506,41 @@ def action_scroll_to(
                 "backend": be.name,
             }
             if click_found and chosen.bounds:
-                cx, cy = chosen.bounds.center
+                old_cx, old_cy = chosen.bounds.center
+                cx, cy = old_cx, old_cy
+                safe_margin = min(90, screen_h // 4) if screen_h > 0 else 0
+                if screen_h > 0 and (cy < safe_margin or cy > screen_h - safe_margin):
+                    swipe_x = max(1, screen_w // 2) if screen_w > 0 else cx
+                    delta = min(int(screen_h * 0.28), max(120, abs(cy - (screen_h // 2))))
+                    if cy < safe_margin:
+                        # Too close to status bar / notch: pull content down toward center
+                        start_y = int(screen_h * 0.35)
+                        end_y = min(int(screen_h * 0.80), start_y + delta)
+                    else:
+                        # Too close to bottom safe area / tab bar: push content up toward center
+                        start_y = int(screen_h * 0.65)
+                        end_y = max(int(screen_h * 0.20), start_y - delta)
+                    be.swipe(swipe_x, start_y, swipe_x, end_y, duration_s=0.30)
+                    time.sleep(0.25)
+                    nudge_snap = be.get_tree(interactive_only=False, max_elements=0)
+                    nw = nudge_snap.screen_width or screen_w
+                    nh = nudge_snap.screen_height or screen_h
+                    nudge_visible = [el for el in nudge_snap.elements if _is_in_visible_viewport(el, nw, nh)]
+                    nudge_matches = _match_elements(nudge_visible, label=label, identifier=identifier)
+                    if nudge_matches and nudge_matches[0].bounds:
+                        chosen = nudge_matches[0]
+                        res["element"] = chosen.to_dict()
+                        cx, cy = chosen.bounds.center
+                    res["safe_area_nudge"] = True
+                    res["nudged_from"] = [old_cx, old_cy]
+                    res["nudged_to"] = [cx, cy]
                 res["click"] = be.tap(cx, cy)
             return res
 
-        fp = tuple(f"{e.role}:{e.label}:{e.identifier}" for e in snap.elements[:40])
+        fp = tuple(
+            f"{e.role}:{e.label}:{e.identifier}:{e.bounds.y if e.bounds else ''}"
+            for e in visible_elements[:40]
+        )
         if prev_fp is not None and fp == prev_fp:
             return {
                 "ok": False,
@@ -462,8 +552,7 @@ def action_scroll_to(
         prev_fp = fp
 
         if step < max_swipes:
-            w, h = be.get_screen_size()
-            x1, y1, x2, y2 = _direction_coords(direction, w, h)
+            x1, y1, x2, y2 = _direction_coords(direction, screen_w, screen_h)
             be.swipe(x1, y1, x2, y2, duration_s=0.35)
             time.sleep(0.25)
 
@@ -536,8 +625,20 @@ def action_open(
     backend_pref: str = "auto",
     wda_url: str | None = None,
     cold: bool = False,
+    restart: bool = False,
+    env_vars: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    if env_vars and "://" in target:
+        raise ValueError("--env cannot be used with a URL/deep link; pass a bundle ID instead.")
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+    if restart or env_vars:
+        effective_restart = bool(restart or cold)
+        res = be.open_app(target, env=env_vars, restart=effective_restart)
+        if cold and "://" not in target:
+            res["cold_launch"] = True
+        if effective_restart and "://" not in target:
+            res["restarted"] = True
+        return res
     if cold and "://" not in target:
         try:
             be.terminate_app(target)
@@ -554,6 +655,15 @@ def action_open(
     if cold and "://" not in target:
         res["cold_launch"] = True
     return res
+
+
+def action_app_info(
+    device: DeviceInfo,
+    bundle_id: str,
+    keys: list[str] | None = None,
+    app_type: str = "User",
+) -> dict[str, Any]:
+    return get_app_info(device, bundle_id=bundle_id, keys=keys, app_type=app_type)
 
 
 def action_terminate(

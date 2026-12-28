@@ -2,6 +2,31 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.5.0] - 2026-12-28
+
+### Fixed (P0 — Real-Device Reliability & Exit-Code Accuracy)
+- **Stopped `iap daemon` and `iap batch` from swallowing non-zero exit codes (`daemon.py`, `batch.py`)**:
+  - Click 8.x returns the integer exit code from `cli.main(..., standalone_mode=False)` instead of raising `click.exceptions.Exit`. Both `_execute_cli_argv()` and `run_batch()` now inspect the integer return value so daemon invocations propagate real non-zero exit codes (breaking shell `&&` chains properly) and `iap batch` fails fast with populated error details.
+- **Fixed `--top-window` on apps with floating debug/FPS `UIWindow` overlays (`ui_tree.py`, `actions.py`, `cli.py`)**:
+  - `_finalize_elements()` now inspects per-window frame area, interactive count, and element coverage to skip thin floating debug/HUD/status-bar overlay windows while preserving real Alerts, Sheets, and Modals.
+  - `action_click(..., top_window=True)` automatically falls back to all-window matching when a multi-window top-window lookup finds 0 matches (tagging `top_window_fallback=True` in JSON/text output); added `--strict-top-window` to enforce strict single-window isolation when needed.
+- **Fixed `scroll-to --click` off-screen cached cell matches and safe-area edge taps (`actions.py`)**:
+  - Filters out off-screen/preloaded `UITableView`/`UICollectionView` cells whose centers lie outside the visible viewport before matching.
+  - When `--click` hits an element near the top status bar/notch (`y < 90pt`) or bottom safe area (`y > screen_h - 90pt`), automatically performs a gentle centering swipe, re-reads fresh coordinates, and taps safely (reporting `safe_area_nudge=True`).
+
+### Added (P1 / P2 — Env Launch, Fast App Metadata & Ergonomics)
+- **`iap open --env '<json>' --restart` (`device.py`, `backends/`, `actions.py`, `cli.py`)**:
+  - Injects launch environment variables on physical iOS 17+ devices via `xcrun devicectl device process launch --environment-variables '<json>'` (works on both dev-signed and enterprise `get-task-allow=false` builds) and on Simulators via `xcrun simctl launch` with automatic `SIMCTL_CHILD_` env prefixing.
+  - `--restart` is unified across `WDABackend` and `CoreDeviceBackend` as `terminate → sleep(1.0) → devicectl launch` to avoid intermittent `CoreDeviceError 10004` caused by `devicectl --terminate-existing`.
+- **`iap app-info <bundle_id> [--key <Info.plist key>]` (`device.py`, `actions.py`, `cli.py`)**:
+  - Wraps `pymobiledevice3 apps list --udid <udid> -t User` (<1s on physical devices, with `NO_COLOR=1` + ANSI stripping for `pymobiledevice3` v11 compatibility and auto-fallback to `-t Any` for system apps; reads Simulator `.app/Info.plist` + `codesign` entitlements locally).
+  - Displays version/build, `get-task-allow`, `AppIdentifierPrefix`, Entitlements, and requested Info.plist keys (with 0-based indices for lists such as `LSApplicationQueriesSchemes`).
+- **Lightweight ergonomics & large-list timeout hint (`cli.py`, `actions.py`, `backends/wda.py`)**:
+  - Added `iap launch` as a first-class alias for `iap open` plus `Did you mean '...'?` hints for common command typos.
+  - Enriched WDA `GET /source` 12s timeout errors during `action_click` / `get_tree` with an explicit hint for massive unfiltered lists and video streams (`超大列表或视频流请先筛选或改用 --xy`).
+- **Agent Skill speed guidelines (`skills/ios-autopilot/SKILL.md`)**:
+  - Documented the real-device-verified parent-decision + fast-subagent (`flash` tier) loop with 3-failure circuit breaker, static-page `iap tree -i` preference (low-res default when screenshots are needed), and ~10s deterministic batching rules.
+
 ## [0.4.0] - 2026-12-12
 
 ### Performance & Physical-Device WDA Resilience

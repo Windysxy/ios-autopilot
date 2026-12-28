@@ -61,8 +61,13 @@ class IOSBackend(ABC):
         """Capture a raw PNG screenshot to `out_path` and return the path."""
 
     @abstractmethod
-    def open_app(self, target: str) -> dict[str, Any]:
-        """Launch a bundle ID or open a URL/deep link."""
+    def open_app(
+        self,
+        target: str,
+        env: dict[str, str] | None = None,
+        restart: bool = False,
+    ) -> dict[str, Any]:
+        """Launch a bundle ID (optionally with restart & env vars) or open a URL/deep link."""
 
     def terminate_app(self, bundle_id: str) -> dict[str, Any]:
         """Terminate a running app by bundle ID."""

@@ -415,13 +415,25 @@ class SimulatorBackend(IOSBackend):
     def screenshot(self, out_path: str) -> str:
         return sim_screenshot(self.device.udid, out_path)
 
-    def open_app(self, target: str) -> dict[str, Any]:
+    def open_app(
+        self,
+        target: str,
+        env: dict[str, str] | None = None,
+        restart: bool = False,
+    ) -> dict[str, Any]:
         if "://" in target:
+            if env:
+                raise BackendError("--env is only supported when launching an app bundle ID, not a URL.")
             res = sim_open_url(self.device.udid, target)
             res["backend"] = self.name
             return res
-        res = sim_launch(self.device.udid, target)
+        if restart:
+            sim_terminate(self.device.udid, target)
+            time.sleep(0.5)
+        res = sim_launch(self.device.udid, target, env=env)
         res["backend"] = self.name
+        if restart:
+            res["restarted"] = True
         return res
 
     def terminate_app(self, bundle_id: str) -> dict[str, Any]:

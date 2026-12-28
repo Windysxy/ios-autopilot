@@ -29,7 +29,16 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from ..device import pmd3_tunnel_args, pymobiledevice3_cmd, run_cmd
+from ..device import (
+    DeviceError,
+    physical_launch,
+    physical_terminate,
+    pmd3_tunnel_args,
+    pymobiledevice3_cmd,
+    run_cmd,
+    sim_launch,
+    sim_terminate,
+)
 from ..models import DeviceInfo, TreeSnapshot
 from ..ui_tree import parse_wda_xml
 from .base import BackendError, IOSBackend
@@ -259,9 +268,9 @@ class WDABackend(IOSBackend):
         except TimeoutError as exc:
             raise BackendError(
                 f"WDA `GET /source` timed out after {tree_timeout:.0f}s — a video player, live feed, "
-                "or continuous animation may be blocking WDA's main thread. "
-                "Use `iap snap` (auto-falls back to DVT) + `iap click --xy` to navigate to a static screen, "
-                "or run `iap wda restart` to recover."
+                "large unfiltered list, or continuous animation may be blocking WDA's main thread. "
+                "超大列表或视频流请先筛选或改用 --xy "
+                "(use `iap snap` which auto-falls back to DVT + `iap click --xy`, or run `iap wda restart`)."
             ) from exc
 
         elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -511,10 +520,17 @@ class WDABackend(IOSBackend):
                 f"WDA `/screenshot` failed ({exc}) and DVT fallback was unavailable."
             ) from exc
 
-    def open_app(self, target: str) -> dict[str, Any]:
-        sid = self._ensure_session()
+    def open_app(
+        self,
+        target: str,
+        env: dict[str, str] | None = None,
+        restart: bool = False,
+    ) -> dict[str, Any]:
         t0 = time.perf_counter()
         if "://" in target:
+            if env:
+                raise BackendError("--env is only supported when launching an app bundle ID, not a URL.")
+            sid = self._ensure_session()
             # Restore `auto` so URL Schemes route cleanly instead of conflicting with SpringBoard mode
             self._set_active_app_mode("auto")
             self._request("POST", f"/session/{sid}/url", body={"url": target})
@@ -524,13 +540,56 @@ class WDABackend(IOSBackend):
                 "backend": self.name,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
+
+        if restart:
+            try:
+                self.terminate_app(target)
+            except Exception:
+                try:
+                    if self.device.kind == "simulator":
+                        sim_terminate(self.device.udid, target)
+                    else:
+                        physical_terminate(self.device.udid, target)
+                except Exception:
+                    pass
+            # Avoid `devicectl --terminate-existing` (CoreDeviceError 10004) by waiting cleanly after terminate
+            time.sleep(1.0)
+
+        if env:
+            try:
+                if self.device.kind == "simulator":
+                    res = sim_launch(self.device.udid, target, env=env)
+                else:
+                    res = physical_launch(self.device.udid, target, env=env)
+            except DeviceError as exc:
+                raise BackendError(str(exc)) from exc
+            res["backend"] = self.name
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            if restart:
+                res["restarted"] = True
+            return res
+
+        if restart and self.device.kind == "physical":
+            try:
+                res = physical_launch(self.device.udid, target)
+                res["backend"] = self.name
+                res["restarted"] = True
+                res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                return res
+            except DeviceError:
+                pass
+
+        sid = self._ensure_session()
         self._request("POST", f"/session/{sid}/wda/apps/activate", body={"bundleId": target})
-        return {
+        res = {
             "ok": True,
             "bundle_id": target,
             "backend": self.name,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if restart:
+            res["restarted"] = True
+        return res
 
     def terminate_app(self, bundle_id: str) -> dict[str, Any]:
         sid = self._ensure_session()

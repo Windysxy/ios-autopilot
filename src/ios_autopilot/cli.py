@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 from typing import Any
@@ -10,6 +11,7 @@ import click
 
 from . import __version__
 from .actions import (
+    action_app_info,
     action_apps,
     action_click,
     action_crash_latest,
@@ -70,7 +72,83 @@ def _device(ctx: click.Context):
     return resolve_device(ctx.obj.get("udid"))
 
 
-@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+def _parse_env_json(raw: str | None) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON for --env: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            "--env must be a JSON object mapping variable names to string values, e.g. '{\"MOCK\": \"1\"}'."
+        )
+    out: dict[str, str] = {}
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not k:
+            raise ValueError("--env keys must be non-empty strings.")
+        if isinstance(v, str):
+            out[k] = v
+        elif isinstance(v, bool):
+            out[k] = "true" if v else "false"
+        elif isinstance(v, (int, float)):
+            out[k] = str(v)
+        else:
+            raise ValueError(f"--env value for '{k}' must be a string (or scalar), got {type(v).__name__}.")
+    return out
+
+
+class _AliasedGroup(click.Group):
+    """Click Group supporting convenient command aliases (e.g. `launch` -> `open`) and typo hints."""
+
+    _ALIASES: dict[str, str] = {
+        "launch": "open",
+    }
+
+    _TYPO_HINTS: dict[str, str] = {
+        "start": "open",
+        "run": "open",
+        "tap": "click",
+        "press": "click",
+        "kill": "terminate",
+        "stop": "terminate",
+        "screenshot": "snap",
+        "info": "app-info",
+        "appinfo": "app-info",
+        "logs": "syslog",
+    }
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        rv = super().get_command(ctx, cmd_name)
+        if rv is not None:
+            return rv
+        alias = self._ALIASES.get(cmd_name)
+        if alias:
+            return super().get_command(ctx, alias)
+        return None
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
+        try:
+            return super().resolve_command(ctx, args)
+        except click.UsageError as exc:
+            if args and "No such command" in exc.format_message():
+                bad = args[0]
+                known = sorted({*self.list_commands(ctx), *self._ALIASES.keys()})
+                suggestion = self._TYPO_HINTS.get(bad.lower())
+                if not suggestion:
+                    matches = difflib.get_close_matches(bad, known, n=1, cutoff=0.6)
+                    suggestion = matches[0] if matches else None
+                if suggestion:
+                    raise click.UsageError(
+                        f"No such command '{bad}'. Did you mean '{suggestion}'?",
+                        ctx=ctx,
+                    ) from exc
+            raise
+
+
+@click.group(cls=_AliasedGroup, context_settings={"help_option_names": ["-h", "--help"]})
 @click.version_option(__version__, "-v", "--version", prog_name="ios-autopilot")
 @click.option("-u", "--udid", default=None, help="Target Simulator or physical iPhone UDID (or name).")
 @click.option(
@@ -200,6 +278,85 @@ def cmd_apps(ctx: click.Context, filter_text: str | None, user_only: bool) -> No
         _fail(ctx, exc)
 
 
+@cli.command("app-info")
+@click.argument("bundle_id")
+@click.option(
+    "-k",
+    "--key",
+    "keys",
+    multiple=True,
+    help="Extract specific Info.plist / Entitlements key(s), e.g. LSApplicationQueriesSchemes.",
+)
+@click.option(
+    "-t",
+    "--type",
+    "app_type",
+    type=click.Choice(["User", "System", "Any"], case_sensitive=False),
+    default="User",
+    help="Physical app scope to query first (default: User, <1s; auto-falls back to Any on miss).",
+)
+@click.pass_context
+def cmd_app_info(ctx: click.Context, bundle_id: str, keys: tuple[str, ...], app_type: str) -> None:
+    """Read installed app version, Entitlements, and Info.plist keys (<1s on physical iOS)."""
+    try:
+        norm_type = {"user": "User", "system": "System", "any": "Any"}[app_type.lower()]
+        res = action_app_info(
+            _device(ctx),
+            bundle_id=bundle_id,
+            keys=list(keys) if keys else None,
+            app_type=norm_type,
+        )
+        ver_str = res["version"] or "(unknown)"
+        if res.get("build"):
+            ver_str = f"{ver_str} ({res['build']})"
+        signing = res.get("signing") or {}
+        lines = [
+            f"Bundle ID  : {res['bundle_id']}",
+            f"Name       : {res['name'] or '(none)'}",
+            f"Version    : {ver_str}",
+            f"Type       : {res['type']} ({res['kind']}, via={res['via']}, {res['elapsed_ms']}ms)",
+        ]
+        if res.get("minimum_os_version"):
+            lines.append(f"Min iOS    : {res['minimum_os_version']}")
+        if signing.get("app_identifier_prefix"):
+            lines.append(f"AppPrefix  : {signing['app_identifier_prefix']}")
+        if signing.get("application_identifier"):
+            lines.append(f"AppID      : {signing['application_identifier']}")
+        if signing.get("get_task_allow") is not None:
+            lines.append(f"Debuggable : get-task-allow={signing['get_task_allow']}")
+
+        ent = res.get("entitlements") or {}
+        if ent and not keys:
+            lines.append(f"Entitlements ({len(ent)}):")
+            for ek, ev in sorted(ent.items()):
+                lines.append(f"  - {ek}: {json.dumps(ev, ensure_ascii=False)}")
+
+        for k, info in (res.get("keys") or {}).items():
+            if not info.get("found"):
+                lines.append(f"Key {k}: (not found)")
+            elif info.get("type") == "list":
+                items = info.get("items") or []
+                lines.append(f"Key {k} ({len(items)} items):")
+                for item in items:
+                    val_txt = (
+                        item["value"]
+                        if isinstance(item["value"], str)
+                        else json.dumps(item["value"], ensure_ascii=False)
+                    )
+                    lines.append(f"  [{item['index']}] {val_txt}")
+            else:
+                val_txt = (
+                    info["value"]
+                    if isinstance(info["value"], str)
+                    else json.dumps(info["value"], ensure_ascii=False)
+                )
+                lines.append(f"Key {k}: {val_txt}")
+
+        _emit(ctx, res, "\n".join(lines))
+    except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc)
+
+
 @cli.command("prep")
 @click.option("--reveal-dev-mode", is_flag=True, help="Reveal the Developer Mode toggle on a physical iPhone.")
 @click.option("--mount-ddi", "mount_ddi_flag", is_flag=True, help="Auto-mount Developer Disk Image (DDI) on a physical iPhone.")
@@ -321,7 +478,8 @@ def cmd_observe(
 @click.option("--exact", is_flag=True, help="Require exact match for --label/--id.")
 @click.option("--instance", type=int, default=0, help="Pick the Nth match (0-indexed).")
 @click.option("--clickable", is_flag=True, help="Only match interactive elements.")
-@click.option("--top-window", is_flag=True, help="Restrict matching to the topmost Window (Modal/Sheet/Alert).")
+@click.option("--top-window", is_flag=True, help="Prefer the topmost substantive Window (auto-falls back if 0 matches).")
+@click.option("--strict-top-window", is_flag=True, help="Strictly restrict matching to the topmost Window without all-window fallback.")
 @click.option("--wait", "wait_timeout", type=float, default=0.0, help="Wait up to N seconds for the element to appear.")
 @click.pass_context
 def cmd_click(
@@ -334,6 +492,7 @@ def cmd_click(
     instance: int,
     clickable: bool,
     top_window: bool,
+    strict_top_window: bool,
     wait_timeout: float,
 ) -> None:
     """Tap a UI element by cached index, semantic label/id, or logical coordinates."""
@@ -350,6 +509,7 @@ def cmd_click(
             instance=instance,
             clickable_only=clickable,
             top_window=top_window,
+            strict_top_window=strict_top_window,
             wait_timeout=wait_timeout,
             timeout_scale=ctx.obj["timeout_scale"],
         )
@@ -366,6 +526,8 @@ def cmd_click(
         extras = [res["backend"], f"{res['elapsed_ms']}ms"]
         if res.get("quiescence_bypass"):
             extras.append("quiescence_bypass")
+        if res.get("top_window_fallback"):
+            extras.append("top_window_fallback")
         match_count = res.get("match_count", 1)
         if match_count and match_count > 1:
             extras.append(f"matched {match_count} (picked #{res.get('picked_instance', 0)})")
@@ -482,6 +644,8 @@ def cmd_scroll_to(
             msg = f"Found '{el['label'] or el['identifier']}' after {res['swipes']} swipes"
             if click_found:
                 msg += " and clicked it"
+                if res.get("safe_area_nudge"):
+                    msg += " (centered from edge)"
             _emit(ctx, res, msg)
         else:
             _emit(ctx, res, f"Not found after {res['swipes']} swipes ({res.get('reason')})")
@@ -510,20 +674,41 @@ def cmd_key(ctx: click.Context, key_name: str) -> None:
 @cli.command("open")
 @click.argument("target")
 @click.option("--cold", is_flag=True, help="Terminate the app first for a clean cold launch.")
+@click.option(
+    "--restart",
+    is_flag=True,
+    help="Cleanly terminate, wait 1s, and relaunch (avoids devicectl --terminate-existing errors).",
+)
+@click.option(
+    "--env",
+    "env_json",
+    default=None,
+    help="JSON object of launch environment variables, e.g. '{\"API_ENV\": \"staging\"}'.",
+)
 @click.pass_context
-def cmd_open(ctx: click.Context, target: str, cold: bool) -> None:
-    """Launch an app by bundle ID (e.g. com.apple.Preferences) or open a URL/deep link."""
+def cmd_open(ctx: click.Context, target: str, cold: bool, restart: bool, env_json: str | None) -> None:
+    """Launch an app by bundle ID or open a URL/deep link (alias: `launch`)."""
     try:
+        parsed_env = _parse_env_json(env_json)
         res = action_open(
             _device(ctx),
             target=target,
             backend_pref=ctx.obj["backend"],
             wda_url=ctx.obj["wda_url"],
             cold=cold,
+            restart=restart,
+            env_vars=parsed_env,
         )
-        cold_note = ", cold" if res.get("cold_launch") else ""
-        _emit(ctx, res, f"Opened {target} [{res.get('backend', '')}{cold_note}]")
-    except (DeviceError, BackendError) as exc:
+        tags = [t for t in (res.get("backend"), f"via={res['via']}" if res.get("via") else None) if t]
+        if res.get("restarted"):
+            tags.append("restart")
+        elif res.get("cold_launch"):
+            tags.append("cold")
+        env_keys = res.get("env_keys") or []
+        if env_keys:
+            tags.append(f"env={len(env_keys)} vars")
+        _emit(ctx, res, f"Opened {target} [{', '.join(tags)}]")
+    except (DeviceError, BackendError, ValueError) as exc:
         _fail(ctx, exc)
 
 
