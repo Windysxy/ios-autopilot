@@ -23,6 +23,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import socket
 import time
 import urllib.parse
@@ -42,6 +43,28 @@ from ..device import (
 from ..models import DeviceInfo, TreeSnapshot
 from ..ui_tree import parse_wda_xml
 from .base import BackendError, IOSBackend
+
+
+_SESSION_PATH_RE = re.compile(r"^/session/([^/]+)(/.*)?$")
+_STALE_SESSION_PHRASES = (
+    "invalid session",
+    "session does not exist",
+    "no such session",
+)
+_NON_SESSION_404_ERRORS = (
+    "no such element",
+    "no such window",
+    "no such alert",
+    "no such frame",
+    "unknown command",
+    "stale element reference",
+)
+_DEAD_KEEPALIVE_EXCS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -70,7 +93,30 @@ class WDABackend(IOSBackend):
         self._tuned = False
         self._active_app_mode: str = "auto"
         self._screen_size: tuple[int, int] | None = None
+        self._in_session_recovery: bool = False
+        self._wedged_until: float = 0.0
         self.last_screenshot_via: str = "wda"
+        self.last_screenshot_reason: str | None = None
+
+    def is_wda_wedged(self) -> bool:
+        return time.monotonic() < self._wedged_until
+
+    def wda_cooldown_remaining(self) -> float:
+        return max(0.0, self._wedged_until - time.monotonic())
+
+    def mark_wda_wedged(self, duration: float | None = None) -> None:
+        sec = _env_float("IAP_WDA_COOLDOWN_SEC", 15.0) if duration is None else float(duration)
+        if sec <= 0:
+            self._wedged_until = 0.0
+            return
+        self._wedged_until = time.monotonic() + sec
+
+    def _invalidate_session(self) -> None:
+        self._session_id = None
+        self._tuned = False
+        self._active_app_mode = "auto"
+        self._wedged_until = 0.0
+        self._reset_conn()
 
     def _get_conn(self) -> http.client.HTTPConnection:
         if self._conn is None:
@@ -99,37 +145,88 @@ class WDABackend(IOSBackend):
             headers["Content-Type"] = "application/json"
 
         attempts = max(1, retries)
+        attempt = 0
+        session_recovered = False
+        conn_recovered = False
+        cur_path = path
         eff_timeout = timeout if timeout is not None else self._timeout
         last_exc: Exception | None = None
-        for attempt in range(attempts):
+        while attempt < attempts:
+            session_match = _SESSION_PATH_RE.match(cur_path)
             conn = self._get_conn()
             conn.timeout = eff_timeout
             try:
-                conn.request(method.upper(), path, body=payload, headers=headers)
+                conn.request(method.upper(), cur_path, body=payload, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read().decode("utf-8", errors="replace")
                 status = resp.status
-                data = json.loads(raw) if raw.strip() else {}
+                try:
+                    data = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError as exc:
+                    if status >= 400:
+                        data = {"value": raw.strip()}
+                    else:
+                        raise BackendError(f"WDA returned invalid JSON for {cur_path}: {exc}") from exc
                 if status >= 400:
                     val = data.get("value") if isinstance(data, dict) else data
-                    raise BackendError(f"WDA HTTP {status} on {method} {path}: {val}")
+                    low_val = str(val).lower()
+                    has_stale_phrase = any(phrase in low_val for phrase in _STALE_SESSION_PHRASES)
+                    err_name = str(val.get("error") or "").lower() if isinstance(val, dict) else ""
+                    is_non_session_404 = (
+                        status == 404
+                        and not has_stale_phrase
+                        and any(e in err_name for e in _NON_SESSION_404_ERRORS)
+                    )
+                    is_stale_session = bool(
+                        session_match
+                        and (
+                            has_stale_phrase
+                            or (status == 404 and not is_non_session_404)
+                        )
+                    )
+                    if is_stale_session and not session_recovered and not self._in_session_recovery:
+                        session_recovered = True
+                        suffix = session_match.group(2) or ""
+                        self._in_session_recovery = True
+                        try:
+                            self._invalidate_session()
+                            new_sid = self._ensure_session()
+                        finally:
+                            self._in_session_recovery = False
+                        cur_path = f"/session/{new_sid}{suffix}"
+                        continue
+                    raise BackendError(f"WDA HTTP {status} on {method} {cur_path}: {val}")
                 return data if isinstance(data, dict) else {"value": data}
             except (TimeoutError, socket.timeout) as exc:
                 last_exc = exc
                 self._reset_conn()
-                if attempt + 1 < attempts:
+                attempt += 1
+                if attempt < attempts:
                     continue
-                raise TimeoutError(f"WDA timed out after {eff_timeout:.1f}s on {method} {path}") from exc
+                raise TimeoutError(f"WDA timed out after {eff_timeout:.1f}s on {method} {cur_path}") from exc
             except (http.client.HTTPException, OSError) as exc:
                 last_exc = exc
                 self._reset_conn()
-                if attempt + 1 < attempts:
+                if session_match and not session_recovered and not self._in_session_recovery:
+                    session_recovered = True
+                    suffix = session_match.group(2) or ""
+                    self._in_session_recovery = True
+                    try:
+                        self._invalidate_session()
+                        new_sid = self._ensure_session()
+                    finally:
+                        self._in_session_recovery = False
+                    cur_path = f"/session/{new_sid}{suffix}"
                     continue
-            except json.JSONDecodeError as exc:
-                raise BackendError(f"WDA returned invalid JSON for {path}: {exc}") from exc
+                if not session_match and isinstance(exc, _DEAD_KEEPALIVE_EXCS) and not conn_recovered:
+                    conn_recovered = True
+                    continue
+                attempt += 1
+                if attempt < attempts:
+                    continue
 
         raise BackendError(
-            f"Cannot reach WebDriverAgent at {self.base_url}{path}: {last_exc}. "
+            f"Cannot reach WebDriverAgent at {self.base_url}{cur_path}: {last_exc}. "
             "Start WDA with `iap wda start` (or forward port 8100 via `pymobiledevice3 usbmux forward 8100 8100`)."
         )
 
@@ -230,11 +327,12 @@ class WDABackend(IOSBackend):
     def get_screen_size(self) -> tuple[int, int]:
         if self._screen_size is not None:
             return self._screen_size
-        sid = self._ensure_session()
+        self._ensure_session()
         if self.device.kind == "physical":
             # SpringBoard mode returns exact logical dimensions (~147ms, -40%) and never hangs on video pages
             self._set_active_app_mode("com.apple.springboard")
         try:
+            sid = self._ensure_session()
             res = self._request("GET", f"/session/{sid}/window/size", timeout=5.0, retries=1)
             val = res.get("value") or {}
             w = int(val.get("width") or 390)
@@ -266,13 +364,16 @@ class WDABackend(IOSBackend):
                 retries=1,
             )
         except TimeoutError as exc:
+            self.mark_wda_wedged()
             raise BackendError(
                 f"WDA `GET /source` timed out after {tree_timeout:.0f}s — a video player, live feed, "
                 "large unfiltered list, or continuous animation may be blocking WDA's main thread. "
                 "超大列表或视频流请先筛选或改用 --xy "
-                "(use `iap snap` which auto-falls back to DVT + `iap click --xy`, or run `iap wda restart`)."
+                "(use `iap snap` which auto-falls back to DVT + `iap click --xy`, or run `iap wda restart`).",
+                code="wda_wedged",
             ) from exc
 
+        self._wedged_until = 0.0
         elapsed_ms = (time.perf_counter() - t0) * 1000
         xml_text = str(res.get("value") or "")
         w, h = self._screen_size or (0, 0)
@@ -294,11 +395,12 @@ class WDABackend(IOSBackend):
         return snap
 
     def tap(self, x: int, y: int) -> dict[str, Any]:
-        sid = self._ensure_session()
+        self._ensure_session()
         input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
         t0 = time.perf_counter()
 
         def _do() -> Any:
+            sid = self._ensure_session()
             return self._request(
                 "POST",
                 f"/session/{sid}/actions",
@@ -355,6 +457,7 @@ class WDABackend(IOSBackend):
             )
             if not eid:
                 return False
+            sid = self._ensure_session()
             self._request(
                 "POST",
                 f"/session/{sid}/element/{eid}/clear",
@@ -367,7 +470,7 @@ class WDABackend(IOSBackend):
             return False
 
     def type_text(self, text: str, clear: bool = False, verify: bool = True) -> dict[str, Any]:
-        sid = self._ensure_session()
+        self._ensure_session()
         input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
         force_fast = os.environ.get("IAP_WDA_FAST_INPUT", "").strip().lower() in ("1", "true", "yes")
         if not force_fast:
@@ -378,11 +481,13 @@ class WDABackend(IOSBackend):
 
         def _do() -> Any:
             nonlocal clear_method
+            sid = self._ensure_session()
             if clear:
                 if self._try_native_clear(sid, input_timeout):
                     clear_method = "native"
                 else:
                     clear_method = "backspaces"
+                    sid = self._ensure_session()
                     self._request(
                         "POST",
                         f"/session/{sid}/wda/keys",
@@ -391,6 +496,7 @@ class WDABackend(IOSBackend):
                         retries=1,
                     )
             if text:
+                sid = self._ensure_session()
                 self._request(
                     "POST",
                     f"/session/{sid}/wda/keys",
@@ -414,12 +520,13 @@ class WDABackend(IOSBackend):
         return res
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_s: float = 0.35) -> dict[str, Any]:
-        sid = self._ensure_session()
+        self._ensure_session()
         input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
         t0 = time.perf_counter()
         dur_ms = max(50, int(round(duration_s * 1000)))
 
         def _do() -> Any:
+            sid = self._ensure_session()
             return self._request(
                 "POST",
                 f"/session/{sid}/actions",
@@ -501,6 +608,17 @@ class WDABackend(IOSBackend):
         return None
 
     def screenshot(self, out_path: str) -> str:
+        self.last_screenshot_reason = None
+        if self.is_wda_wedged() and self.device.kind == "physical":
+            self.last_screenshot_reason = "wda_cooldown"
+            fallback = self._dvt_screenshot_fallback(out_path)
+            if fallback:
+                return fallback
+            raise BackendError(
+                "WDA is in wedge cooldown after a recent timeout and DVT screenshot fallback was unavailable.",
+                code="wda_wedged",
+            )
+
         shot_timeout = _env_float("IAP_WDA_SCREENSHOT_TIMEOUT", 8.0)
         try:
             res = self._request("GET", "/screenshot", timeout=shot_timeout, retries=1)
@@ -512,12 +630,16 @@ class WDABackend(IOSBackend):
             self.last_screenshot_via = "wda"
             return out_path
         except (TimeoutError, BackendError) as exc:
+            if isinstance(exc, TimeoutError):
+                self.mark_wda_wedged()
+                self.last_screenshot_reason = "wda_timeout"
             # WDA main thread may be blocked by an animation page — bypass via DVT screenshot!
             fallback = self._dvt_screenshot_fallback(out_path)
             if fallback:
                 return fallback
             raise BackendError(
-                f"WDA `/screenshot` failed ({exc}) and DVT fallback was unavailable."
+                f"WDA `/screenshot` failed ({exc}) and DVT fallback was unavailable.",
+                code="wda_wedged" if isinstance(exc, TimeoutError) else None,
             ) from exc
 
     def open_app(
@@ -525,14 +647,18 @@ class WDABackend(IOSBackend):
         target: str,
         env: dict[str, str] | None = None,
         restart: bool = False,
+        args: list[str] | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         if "://" in target:
             if env:
                 raise BackendError("--env is only supported when launching an app bundle ID, not a URL.")
-            sid = self._ensure_session()
+            if args:
+                raise BackendError("--arg is only supported when launching an app bundle ID, not a URL.")
+            self._ensure_session()
             # Restore `auto` so URL Schemes route cleanly instead of conflicting with SpringBoard mode
             self._set_active_app_mode("auto")
+            sid = self._ensure_session()
             self._request("POST", f"/session/{sid}/url", body={"url": target})
             return {
                 "ok": True,
@@ -555,12 +681,15 @@ class WDABackend(IOSBackend):
             # Avoid `devicectl --terminate-existing` (CoreDeviceError 10004) by waiting cleanly after terminate
             time.sleep(1.0)
 
-        if env:
+        if env or args:
             try:
                 if self.device.kind == "simulator":
-                    res = sim_launch(self.device.udid, target, env=env)
+                    res = sim_launch(self.device.udid, target, args=args, env=env)
                 else:
-                    res = physical_launch(self.device.udid, target, env=env)
+                    if args:
+                        res = physical_launch(self.device.udid, target, env=env, args=args)
+                    else:
+                        res = physical_launch(self.device.udid, target, env=env)
             except DeviceError as exc:
                 raise BackendError(str(exc)) from exc
             res["backend"] = self.name
@@ -609,6 +738,7 @@ class WDABackend(IOSBackend):
         try:
             sid = self._ensure_session()
             app = self._request("GET", f"/session/{sid}/wda/activeAppInfo", timeout=4.0, retries=1).get("value") or {}
+            sid = self._ensure_session()
             locked = self._request("GET", f"/session/{sid}/wda/locked", timeout=4.0, retries=1).get("value")
             base["active_app"] = {
                 "bundle_id": app.get("bundleId", ""),
@@ -621,4 +751,4 @@ class WDABackend(IOSBackend):
         return base
 
     def close(self) -> None:
-        self._reset_conn()
+        self._invalidate_session()

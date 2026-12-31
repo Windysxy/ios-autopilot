@@ -259,6 +259,7 @@ class CoreDeviceBackend(IOSBackend):
         target: str,
         env: dict[str, str] | None = None,
         restart: bool = False,
+        args: list[str] | None = None,
     ) -> dict[str, Any]:
         if "://" in target:
             raise BackendError(
@@ -273,7 +274,10 @@ class CoreDeviceBackend(IOSBackend):
                 pass
             # Avoid `devicectl --terminate-existing` (CoreDeviceError 10004) by waiting cleanly after terminate
             time.sleep(1.0)
-        res = physical_launch(self.device.udid, target, env=env)
+        if args:
+            res = physical_launch(self.device.udid, target, env=env, args=args)
+        else:
+            res = physical_launch(self.device.udid, target, env=env)
         res["backend"] = self.name
         res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         if restart:

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections.abc import Iterator
 from datetime import date, datetime
 from pathlib import Path
@@ -446,7 +447,8 @@ def sim_launch(
     args: list[str] | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    cmd = ["xcrun", "simctl", "launch", udid, bundle_id, *(args or [])]
+    norm_args = [str(a) for a in args] if args else []
+    cmd = ["xcrun", "simctl", "launch", udid, bundle_id, *norm_args]
     launch_env: dict[str, str] | None = None
     if env:
         launch_env = os.environ.copy()
@@ -457,6 +459,8 @@ def sim_launch(
     res: dict[str, Any] = {"ok": True, "udid": udid, "bundle_id": bundle_id, "output": proc.stdout.strip()}
     if env:
         res["env_keys"] = sorted(env.keys())
+    if norm_args:
+        res["args"] = norm_args
     return res
 
 
@@ -607,40 +611,38 @@ def physical_launch(
     udid: str,
     bundle_id: str,
     env: dict[str, str] | None = None,
+    args: list[str] | None = None,
 ) -> dict[str, Any]:
     xcrun = find_executable("xcrun")
-    if env:
+    norm_args = [str(a) for a in args] if args else []
+    if env or norm_args:
         if not xcrun:
             raise DeviceError(
-                "`xcrun devicectl` is required to launch an app with `--env` on a physical iOS device."
+                "`xcrun devicectl` is required to launch an app with `--env` or launch arguments on a physical iOS device."
             )
-        env_payload = json.dumps({str(k): str(v) for k, v in env.items()}, ensure_ascii=False)
-        proc = run_cmd(
-            [
-                xcrun,
-                "devicectl",
-                "device",
-                "process",
-                "launch",
-                "--device",
-                udid,
-                "--environment-variables",
-                env_payload,
-                bundle_id,
-            ],
-            timeout=30.0,
-        )
+        cmd = [xcrun, "devicectl", "device", "process", "launch", "--device", udid]
+        if env:
+            env_payload = json.dumps({str(k): str(v) for k, v in env.items()}, ensure_ascii=False)
+            cmd.extend(["--environment-variables", env_payload])
+        cmd.append(bundle_id)
+        if norm_args:
+            cmd.extend(["--", *norm_args])
+        proc = run_cmd(cmd, timeout=30.0)
         if proc.returncode == 0:
-            return {
+            res: dict[str, Any] = {
                 "ok": True,
                 "udid": udid,
                 "bundle_id": bundle_id,
                 "via": "devicectl",
-                "env_keys": sorted(env.keys()),
             }
+            if env:
+                res["env_keys"] = sorted(env.keys())
+            if norm_args:
+                res["args"] = norm_args
+            return res
         err = (proc.stderr or proc.stdout or "").strip()
         raise DeviceError(
-            f"Could not launch '{bundle_id}' with --env on physical device {udid} via devicectl: {err}"
+            f"Could not launch '{bundle_id}' with custom env/args on physical device {udid} via devicectl: {err}"
         )
 
     if xcrun:
@@ -1013,6 +1015,90 @@ def _sim_read_app_metadata(udid: str, bundle_id: str) -> tuple[dict[str, Any], d
     return meta, entitlements
 
 
+def resolve_bundle_executable(device: DeviceInfo, bundle_id: str) -> str:
+    """Resolve an app's `CFBundleExecutable` process name from its bundle identifier."""
+    bid = (bundle_id or "").strip()
+    if not bid:
+        raise DeviceError("Bundle ID must not be empty.")
+
+    is_sim = getattr(device, "is_simulator", device.kind == "simulator")
+    if is_sim:
+        try:
+            meta, _ = _sim_read_app_metadata(device.udid, bid)
+            exe = str(meta.get("CFBundleExecutable") or "").strip()
+            if exe:
+                return exe
+        except Exception:
+            pass
+
+        xcrun = find_executable("xcrun")
+        plutil = find_executable("plutil") or "/usr/bin/plutil"
+        if xcrun:
+            proc = run_cmd([xcrun, "simctl", "listapps", device.udid], timeout=20.0)
+            if proc.returncode == 0 and proc.stdout.strip():
+                conv = subprocess.run(
+                    [plutil, "-convert", "json", "-o", "-", "-"],
+                    input=proc.stdout,
+                    text=True,
+                    capture_output=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if conv.returncode == 0 and conv.stdout.strip():
+                    try:
+                        raw = json.loads(conv.stdout)
+                        entry = raw.get(bid) if isinstance(raw, dict) else None
+                        if isinstance(entry, dict):
+                            exe = str(entry.get("CFBundleExecutable") or "").strip()
+                            if exe:
+                                return exe
+                    except json.JSONDecodeError:
+                        pass
+    else:
+        for app_type in ("User", "Any"):
+            try:
+                raw_apps = _pmd3_apps_list_raw(device.udid, app_type=app_type)
+                entry = raw_apps.get(bid)
+                if isinstance(entry, dict):
+                    exe = str(entry.get("CFBundleExecutable") or "").strip()
+                    if exe:
+                        return exe
+            except Exception:
+                break
+
+        xcrun = find_executable("xcrun")
+        if xcrun:
+            with tempfile.NamedTemporaryFile(prefix="iap-apps-exe-", suffix=".json", delete=False) as tf:
+                tmp_path = tf.name
+            try:
+                proc = run_cmd(
+                    [xcrun, "devicectl", "device", "info", "apps", "--device", device.udid, "--json-output", tmp_path],
+                    timeout=30.0,
+                )
+                if proc.returncode == 0 and os.path.exists(tmp_path):
+                    data = json.loads(Path(tmp_path).read_text(encoding="utf-8", errors="replace"))
+                    for item in (data.get("result") or {}).get("apps") or []:
+                        if str(item.get("bundleIdentifier") or "") != bid:
+                            continue
+                        url = str(item.get("url") or "")
+                        if url:
+                            parsed_path = urllib.parse.unquote(urllib.parse.urlparse(url).path).rstrip("/")
+                            base = os.path.basename(parsed_path)
+                            if base.lower().endswith(".app"):
+                                stem = base[:-4].strip()
+                                if stem:
+                                    return stem
+            except (OSError, json.JSONDecodeError):
+                pass
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    raise DeviceError(f"Could not resolve executable process name (CFBundleExecutable) for bundle ID '{bid}'")
+
+
 def get_app_info(
     device: DeviceInfo,
     bundle_id: str,
@@ -1059,6 +1145,7 @@ def get_app_info(
         "kind": device.kind,
         "via": via,
         "bundle_id": str(meta.get("CFBundleIdentifier") or bundle_id),
+        "executable": str(meta.get("CFBundleExecutable") or ""),
         "name": str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or ""),
         "version": str(meta.get("CFBundleShortVersionString") or ""),
         "build": str(meta.get("CFBundleVersion") or ""),

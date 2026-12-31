@@ -19,8 +19,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .daemon import notify_daemon_invalidate
 from .device import (
     DeviceError,
+    find_executable,
     list_apps,
     pmd3_tunnel_args,
     pymobiledevice3_cmd,
@@ -122,6 +124,59 @@ def wda_status(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
     }
 
 
+def _devicectl_terminate_wda(udid: str) -> list[int]:
+    """Fallback WDA process cleanup via `xcrun devicectl` when `dvt pkill` fails or times out."""
+    xcrun = find_executable("xcrun")
+    if not xcrun:
+        return []
+    terminated: list[int] = []
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="iap-wda-procs-", suffix=".json", delete=False) as tf:
+            tmp_path = tf.name
+        proc = run_cmd(
+            [xcrun, "devicectl", "device", "info", "processes", "--device", udid, "--json-output", tmp_path],
+            timeout=15.0,
+        )
+        if proc.returncode != 0 or not os.path.exists(tmp_path):
+            return []
+        data = json.loads(Path(tmp_path).read_text(encoding="utf-8", errors="replace"))
+        procs = (data.get("result") or {}).get("runningProcesses") or []
+        pids: list[int] = []
+        for p in procs:
+            if not isinstance(p, dict):
+                continue
+            exe = str(p.get("executable") or "")
+            name = str(p.get("name") or "")
+            pid = p.get("processIdentifier")
+            if pid is None:
+                continue
+            if "webdriveragent" in exe.lower() or "webdriveragent" in name.lower():
+                try:
+                    pids.append(int(pid))
+                except (TypeError, ValueError):
+                    continue
+        for pid in pids:
+            try:
+                term_proc = run_cmd(
+                    [xcrun, "devicectl", "device", "process", "terminate", "--device", udid, "--pid", str(pid)],
+                    timeout=10.0,
+                )
+                if term_proc.returncode == 0:
+                    terminated.append(pid)
+            except Exception:
+                continue
+    except Exception:
+        return terminated
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return terminated
+
+
 def wda_stop(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
     """Stop managed WDA runner + port forwarder and kill stale on-device WDA processes."""
     state = _load_state(device.udid)
@@ -131,20 +186,49 @@ def wda_stop(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
         if _kill_pid(pid):
             killed_local.append(int(pid))
 
+    if killed_local:
+        wait_deadline = time.monotonic() + 0.5
+        while time.monotonic() < wait_deadline:
+            if not any(_pid_alive(pid) for pid in killed_local):
+                break
+            time.sleep(0.05)
+        for pid in killed_local:
+            if _pid_alive(pid):
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+
     # Also clean up lingering on-device WebDriverAgentRunner-Runner process
     pmd3 = pymobiledevice3_cmd()
     device_pkill_ok = False
+    device_pkill_error: str | None = None
+    devicectl_terminated_pids: list[int] = []
     if pmd3 and device.kind == "physical":
-        proc = run_cmd(
-            [*pmd3, "developer", "dvt", "pkill", *pmd3_tunnel_args(device.udid), "WebDriverAgentRunner-Runner"],
-            timeout=12.0,
-        )
-        device_pkill_ok = proc.returncode == 0
+        try:
+            proc = run_cmd(
+                [*pmd3, "developer", "dvt", "pkill", *pmd3_tunnel_args(device.udid), "WebDriverAgentRunner-Runner"],
+                timeout=12.0,
+            )
+            device_pkill_ok = proc.returncode == 0
+            if not device_pkill_ok:
+                device_pkill_error = (proc.stderr or proc.stdout or f"pkill exited with code {proc.returncode}").strip()
+        except (subprocess.TimeoutExpired, OSError, Exception) as exc:
+            device_pkill_ok = False
+            device_pkill_error = str(exc)
+
+    if device.kind == "physical" and not device_pkill_ok:
+        devicectl_terminated_pids = _devicectl_terminate_wda(device.udid)
 
     try:
         _state_path(device.udid).unlink(missing_ok=True)
     except OSError:
         pass
+
+    daemon_cache_invalidated = notify_daemon_invalidate(device.udid)
 
     return {
         "ok": True,
@@ -152,6 +236,9 @@ def wda_stop(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
         "port": int(state.get("port") or port),
         "killed_local_pids": killed_local,
         "device_pkill_ok": device_pkill_ok,
+        "device_pkill_error": device_pkill_error,
+        "devicectl_terminated_pids": devicectl_terminated_pids,
+        "daemon_cache_invalidated": daemon_cache_invalidated,
     }
 
 
@@ -160,6 +247,7 @@ def wda_start(
     bundle_id: str | None = None,
     port: int = 8100,
     timeout: float = 25.0,
+    skip_stop: bool = False,
 ) -> dict[str, Any]:
     """Clean stale WDA processes, launch installed WDA via pymobiledevice3, and forward port."""
     if device.kind != "physical":
@@ -172,13 +260,15 @@ def wda_start(
             "Install with `pip install 'ios-autopilot[device]'` or `uv tool install pymobiledevice3`."
         )
 
-    if _probe_wda_http(port):
+    if not skip_stop and _probe_wda_http(port):
         st = wda_status(device, port=port)
         st["already_running"] = True
+        st["daemon_cache_invalidated"] = notify_daemon_invalidate(device.udid)
         return st
 
     # Clean any stale managed processes or leftover WebDriverAgentRunner-Runner on device
-    wda_stop(device, port=port)
+    if not skip_stop:
+        wda_stop(device, port=port)
 
     resolved_bundle = bundle_id or discover_wda_bundle_id(device)
     t0 = time.perf_counter()
@@ -227,6 +317,7 @@ def wda_start(
     deadline = time.perf_counter() + max(3.0, timeout)
     while time.perf_counter() < deadline:
         if _probe_wda_http(port, timeout=1.0):
+            daemon_cache_invalidated = notify_daemon_invalidate(device.udid)
             return {
                 "ok": True,
                 "udid": device.udid,
@@ -235,6 +326,7 @@ def wda_start(
                 "xcuitest_pid": xc_proc.pid,
                 "forward_pid": fwd_proc.pid,
                 "already_running": False,
+                "daemon_cache_invalidated": daemon_cache_invalidated,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
         if xc_proc.poll() is not None:
@@ -242,6 +334,12 @@ def wda_start(
             wda_stop(device, port=port)
             raise DeviceError(
                 f"WDA runner '{resolved_bundle}' exited prematurely (code {xc_proc.returncode}).\n{tail}"
+            )
+        if fwd_proc.poll() is not None:
+            tail = fwd_log_path.read_text(encoding="utf-8", errors="replace")[-800:].strip()
+            wda_stop(device, port=port)
+            raise DeviceError(
+                f"WDA port forwarder (`usbmux forward {port} 8100`) exited prematurely (code {fwd_proc.returncode}).\n{tail}"
             )
         time.sleep(0.4)
 
@@ -259,7 +357,14 @@ def wda_restart(
     port: int = 8100,
     timeout: float = 25.0,
 ) -> dict[str, Any]:
-    wda_stop(device, port=port)
-    res = wda_start(device, bundle_id=bundle_id, port=port, timeout=timeout)
+    stop_res = wda_stop(device, port=port)
+    res = wda_start(device, bundle_id=bundle_id, port=port, timeout=timeout, skip_stop=True)
+    invalidated = notify_daemon_invalidate(device.udid)
     res["restarted"] = True
+    for key in ("killed_local_pids", "device_pkill_ok", "device_pkill_error", "devicectl_terminated_pids"):
+        if key in stop_res:
+            res[key] = stop_res[key]
+    res["daemon_cache_invalidated"] = bool(
+        invalidated or res.get("daemon_cache_invalidated") or stop_res.get("daemon_cache_invalidated")
+    )
     return res

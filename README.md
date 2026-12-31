@@ -52,8 +52,8 @@
   - **S3（未装 `AXe` 时自动降级）**：退回 `xcrun simctl io screenshot` 截屏兜底，并提示一键安装 `AXe`。
 - **真机调试（物理 iPhone / iPad）**
   - **L1（自研 Debug 包）**：通过 `pymobiledevice3 usbmux forward` 转发 `18282` 调试口 + 调优 WDA。
-  - **L2（无源码第三方 App）**：调优 WDA（自动开启 `waitForIdleTimeout=0` + `/source?excluded_attributes=visible`，并自动过滤 SwiftUI 跳转后残留的 `x < 0` 屏幕外幽灵节点）。
-  - **L3（没配证书或 7 天签名过期时自动降级）**：自动退回 `pymobiledevice3` 的 CoreDevice 通道，不需要任何签名即可截屏（~150ms）和坐标点击/拖拽（~61ms），同时提示恢复 WDA 的具体步骤。
+  - **L2（无源码第三方 App）**：调优 WDA（自动开启 `waitForIdleTimeout=0` + `/source?excluded_attributes=visible`，自动过滤 SwiftUI 跳转后残留的 `x < 0` 屏幕外残影节点；WDA 会话失效或长连接断开时自动重建并重放请求；遇到视频流或持续动画把 WDA 拖慢超时后，会进入短冷却期让截图直接走高速系统通道，避免继续卡死）。
+  - **L3（没配证书或 7 天签名过期时自动降级）**：自动退回 `pymobiledevice3` 的 CoreDevice 通道，不需要苹果开发者签名即可截屏（~150ms）和坐标点击/拖拽（~61ms），同时提示恢复 WDA 的具体步骤。
   - **L4（游戏 / WebView / 自绘画面）**：`iap observe` 检测到控件树过少时自动补发一张带编号框的轻量 SoM 截图。
 
 ---
@@ -100,11 +100,11 @@ iap tree -i
 
 # 3. 按文案或缓存编号点击、条件等待、滑动
 iap click --label "General" --wait 5
-iap wait --label "About" --timeout 10
+iap wait "About" --timeout 10
 iap scroll-to --label "VPN" --click
 
-# 4. 也可以把多步操作合并在一次调用里跑完
-iap batch -c "open com.apple.Preferences; wait --label General; click --label General; tree -i"
+# 4. 也可以把多步操作合并在一次调用里跑完（支持 wait / wait-gone 简写，并自动汇总每步耗时和截图路径）
+iap batch -c 'open com.apple.Preferences; wait "General" --timeout 5; click --label General; snap -o /tmp/general.jpg'
 
 # 5. 用完随时停掉常驻进程（不手动停也会在空闲 30 分钟后自动退出）
 iap daemon stop
@@ -145,7 +145,7 @@ iap bridge reset
 仓库里直接附带了可直接安装的 Skill 插件（同时兼容 Claude Code / Antigravity / Codex 等支持 Agent Skills 的工具）：
 
 1. **`skills/ios-autopilot/SKILL.md`**：教 AI 优先读控件树、用 `iap daemon` / `iap batch`、用条件等待代替硬写 `sleep`，以及什么时候该切到 `iap bridge` 或 `iap snap --som`。
-2. **`skills/ios-ai-friendly/SKILL.md`**：给自研 SwiftUI / UIKit 项目的工程改造指南，内置基于 `Network.framework` 的 `#if DEBUG` 调试口模板、`.accessibilityIdentifier` 规范、模拟器带 App Groups 时的 ad-hoc 签名命令，以及正式包 `strings` 零泄漏检查脚本。
+2. **`skills/ios-ai-friendly/SKILL.md`**：给自研 SwiftUI / UIKit 项目的工程改造指南，内置基于 `Network.framework` 的 `#if DEBUG` 调试口模板、`.accessibilityIdentifier` 规范、模拟器带 App Groups 时的 ad-hoc 签名命令，以及正式包用 `strings` 检查调试代码有没有彻底删干净的脚本。
 
 ---
 
@@ -156,25 +156,25 @@ iap bridge reset
 | `iap doctor` | 只读体检：检查 Xcode、AXe、pymobiledevice3、`DevToolsSecurity`、`tunneld`、模拟器、真机、WDA 和 Debug Bridge 状态 |
 | `iap devices [--all]` | 列出当前活跃（或全部）模拟器和真机，并标注自动选中的 `(default)` 设备 |
 | `iap apps [--filter ...]` | 列出模拟器或真机上已安装 App 的 Bundle ID、名称与版本（支持 `--user-only`） |
-| `iap app-info <bundle_id> [--key ...]` | 1 秒内直读真机或模拟器已装 App 的版本号、签名权限（`get-task-allow`、`AppIdentifierPrefix`）及指定 `Info.plist` 字段（如 `--key LSApplicationQueriesSchemes` 带 0 起始索引） |
+| `iap app-info <bundle_id> [--key ...]` | 1 秒内直读真机或模拟器已装 App 的版本号、可执行进程名、签名权限（`get-task-allow`、`AppIdentifierPrefix`）及指定 `Info.plist` 字段（如 `--key LSApplicationQueriesSchemes` 带 0 起始索引） |
 | `iap prep` | 物理机显示开发者模式开关并挂载 DDI；模拟器自动开机 |
-| `iap tree [-i] [--top-window]` | 拉取并裁剪当前页面控件树，过滤纯布局容器、隐藏/屏幕外节点和 SwiftUI 负坐标残影；`--top-window` 会自动跳过 FPS/调试悬浮窗 |
+| `iap tree [-i] [--top-window] [--auto-recover]` | 拉取并裁剪当前页面控件树，过滤纯布局容器、隐藏/屏幕外节点和 SwiftUI 负坐标残影；`--top-window` 会自动跳过 FPS/调试悬浮窗；真机加 `--auto-recover` 可在 WDA 卡死（`wda_wedged`）时自动重启 WDA 并重试一次 |
 | `iap observe [-i]` | 拉取控件树；自定义 UIKit 列表若 `-i` 返回 0 个可交互控件则自动回退完整文本树，真正盲区才补轻量 SoM 截图 |
 | `iap click --index/--label/--id/--xy` | 全量树匹配（不受 120 显示上限截断），支持 `--top-window`（0 命中自动回退全窗口）、`--strict-top-window`、`--wait`、多命中提示与缓存过期告警 |
 | `iap type "文字" [--clear]` | 输入英文或中文（模拟器非 ASCII 粘贴后自动校验是否生效，失败会明确告警而非静默成功） |
-| `iap swipe up/down/left/right` | 滑动屏幕，也支持 `--from X,Y --to X,Y` |
+| `iap swipe up/down/left/right [--duration 350]` | 滑动屏幕，也支持 `--from X,Y --to X,Y` 以及 `--duration-ms` / `--duration`（毫秒） |
 | `iap scroll-to --label "..." [--click]` | 边滚动边全量查树（自动过滤屏幕外缓存行），到底自动停止；带 `--click` 若目标停在顶部状态栏或底部边缘，自动先居中微调再点 |
-| `iap wait --label "..." [--gone]` | 条件轮询等待元素出现或消失（支持 `--slow` / `--timeout-scale`，不会覆盖 `--index` 缓存） |
-| `iap snap [--som] [-o path.jpg]` | 截一张轻量 JPEG 图，加 `--som` 自动叠加 `#N` 编号框 |
-| `iap open <bundle_id_or_url> [--cold] [--restart] [--env '<json>']` | 启动指定 App（别名 `iap launch`）或打开 Deep Link；支持 `--env` 注入启动环境变量，`--restart` 先强杀等待 1 秒再冷启，避开 `devicectl --terminate-existing` 偶发报错 |
+| `iap wait ["文案" \| --label "..." \| --id "..."] [--gone]` | 条件轮询等待元素出现或消失（支持直接传位置参数如 `iap wait "登录" --timeout 5`，以及 `--slow` / `--timeout-scale`，不会覆盖 `--index` 缓存） |
+| `iap snap [--som] [-o/--out/--output path.jpg]` | 截一张轻量 JPEG 图，加 `--som` 自动叠加 `#N` 编号框；WDA 冷却期间自动跳过卡死的 WDA 截屏并改走系统通道快速出图 |
+| `iap open <bundle_id_or_url> [--cold] [--restart] [--env '<json>'] [--env-file env.json] [--arg ... \| --args-json '[...]']` | 启动指定 App（别名 `iap launch`）或打开 Deep Link；支持通过 `--env` / `--env-file` 注入启动环境变量（同时传入时 `--env` 覆盖文件里的同名项），支持可重复的 `--arg` 或 `--args-json` 传入启动参数；`--restart` 先强杀等待 1 秒再冷启，避开 `devicectl --terminate-existing` 偶发报错 |
 | `iap terminate <bundle_id>` | 跨端统一强杀 App（模拟器走 `simctl`，真机走 WDA / `devicectl`） |
-| `iap wda start/status/restart/stop` | 托管真机 WDA 生命周期（自动清理残留进程 → `dvt xcuitest` 拉起 → `usbmux` 转发 8100） |
+| `iap wda start/status [--check]/restart/stop` | 托管真机 WDA 生命周期（`pkill` 失败自动回退 `devicectl` 清理残留进程 → 拉起 WDA → `usbmux` 转发 8100，并自动刷新常驻进程缓存）；`status --check` 在不可达时返回退出码 1，方便脚本直接做健康检查 |
 | `iap crash ls/latest [--process Name]` | 查看真机崩溃报告，自动区分真实 App Crash 与系统 Jetsam OOM |
-| `iap state` / `iap syslog [--process Name]` | 查看后端层级、前台 App、桥接状态和系统日志（真机支持限时流式抓流） |
+| `iap state` / `iap syslog [--process Name \| --bundle-id com.example.app]` | 查看后端层级、前台 App、桥接状态和系统日志；`syslog --bundle-id` 会自动把 Bundle ID 解析成可执行进程名再过滤日志 |
 | `iap bridge ping/state/route/reset/call` | 调用 App 内 `#if DEBUG` 本机 HTTP 调试口 |
 | `iap sim boot/shutdown/terminate/privacy/container` | 模拟器生命周期、权限一键授权和沙盒路径查询 |
-| `iap batch -c "..."` / `-f script.txt` | 单进程批量执行多条命令，支持分号、多行文本和 JSON 数组 |
-| `iap daemon start/status/restart/reset/stop` | 后台常驻 Unix Socket 进程，复用 `axe serve`（自动防漂移轮转与 HID 瞬态重试）与 WDA 长连接 |
+| `iap batch -c "..."` / `-f script.txt` | 单进程批量执行多条命令，支持分号、多行文本、JSON 数组和 `wait "文案"` / `wait-gone "加载中"` 简写；输出自带每步耗时和本次生成的全部截图路径汇总 |
+| `iap daemon start/status [--check]/restart/reset/stop` | 后台常驻 Unix Socket 进程，复用 `axe serve` 与 WDA 长连接；`status --check` 在未启动时输出 `Daemon stopped` 并返回退出码 1，方便脚本做启动前检查 |
 
 ---
 

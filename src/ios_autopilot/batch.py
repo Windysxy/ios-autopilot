@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import shlex
 import sys
 import time
@@ -18,6 +19,10 @@ from typing import Any
 import click
 
 from .device import resolve_device, scoped_resolved_device
+
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+_ATTACHED_SHOT_RE = re.compile(r"#\s*Attached Screenshot[^:]*:\s*(.+?)\s+\(\d+x\d+")
+_SNAP_LINE_RE = re.compile(r"^(.+?)\s+\(\d+x\d+,")
 
 _POSITIONAL_KEYS = {
     "open": ("target",),
@@ -29,6 +34,9 @@ _POSITIONAL_KEYS = {
     "type": ("content", "text"),
     "install": ("app", "app_path"),
     "sleep": ("seconds", "duration"),
+    "wait": ("target",),
+    "wait-for": ("target",),
+    "wait-gone": ("target",),
 }
 
 _FLAG_ALIASES = {
@@ -47,16 +55,26 @@ _FLAG_ALIASES = {
     "top_window": "--top-window",
     "strict_top_window": "--strict-top-window",
     "force_snap": "--force-snap",
+    "auto_recover": "--auto-recover",
     "max_swipes": "--max-swipes",
     "output_path": "--out",
+    "out_path": "--out",
+    "output": "--out",
+    "out": "--out",
     "max_width": "--max-width",
     "no_verify": "--no-verify",
     "process": "--process",
+    "bundle_id": "--bundle-id",
     "user_only": "--user-only",
     "cold": "--cold",
     "restart": "--restart",
     "env": "--env",
+    "env_file": "--env-file",
+    "arg": "--arg",
+    "launch_args": "--arg",
+    "args_json": "--args-json",
     "key": "--key",
+    "check": "--check",
 }
 
 
@@ -102,7 +120,14 @@ def _dict_step_to_argv(step: dict[str, Any]) -> list[str]:
     cmd = str(step.get("cmd") or step.get("op") or "").strip()
     if not cmd:
         raise ValueError(f"Batch step object missing 'cmd'/'op': {step!r}")
-    if "args" in step and isinstance(step["args"], list):
+    # Preserve raw-argv shorthand `{"cmd": "...", "args": [...]}` only when no other fields
+    # are supplied AND it is not an `open`/`launch` step with launch args + target.
+    is_open_cmd = cmd in ("open", "launch")
+    if (
+        "args" in step
+        and isinstance(step["args"], list)
+        and set(step.keys()) <= {"cmd", "op", "args"}
+    ):
         return [cmd, *[str(a) for a in step["args"]]]
 
     argv = [cmd]
@@ -116,10 +141,15 @@ def _dict_step_to_argv(step: dict[str, Any]) -> list[str]:
     for k, v in step.items():
         if k in consumed or v is None:
             continue
-        flag = _FLAG_ALIASES.get(k, f"--{k.replace('_', '-')}")
+        if k == "args" and is_open_cmd:
+            flag = "--arg"
+        else:
+            flag = _FLAG_ALIASES.get(k, f"--{k.replace('_', '-')}")
         if isinstance(v, bool):
             if v:
                 argv.append(flag)
+        elif k == "args_json" and isinstance(v, list):
+            argv.extend([flag, json.dumps(v, ensure_ascii=False)])
         elif isinstance(v, list):
             for item in v:
                 argv.extend([flag, str(item)])
@@ -128,6 +158,53 @@ def _dict_step_to_argv(step: dict[str, Any]) -> list[str]:
         else:
             argv.extend([flag, str(v)])
     return argv
+
+
+def _rewrite_batch_shorthand(tokens: list[str]) -> list[str]:
+    """Expand batch-only wait shorthands (`wait-gone`, `wait-for`) into real CLI argv."""
+    if not tokens:
+        return tokens
+    cmd = tokens[0]
+    rest = tokens[1:]
+    if cmd == "wait-for":
+        return ["wait", *rest]
+    if cmd == "wait-gone":
+        if rest and not rest[0].startswith("-"):
+            return ["wait", "--label", rest[0], "--gone", *rest[1:]]
+        if "--gone" in rest:
+            return ["wait", *rest]
+        return ["wait", "--gone", *rest]
+    return tokens
+
+
+def _extract_screenshot_path(cmd_name: str, data: Any, stdout_text: str) -> str | None:
+    """Detect a screenshot path produced by a batch step (from JSON data or human output)."""
+    if isinstance(data, dict):
+        sp = data.get("screenshot_path")
+        if isinstance(sp, str) and sp.strip():
+            return sp.strip()
+        sc = data.get("screenshot")
+        if isinstance(sc, dict) and isinstance(sc.get("path"), str) and sc["path"].strip():
+            return sc["path"].strip()
+        if isinstance(sc, str) and sc.strip():
+            return sc.strip()
+        p = data.get("path")
+        if isinstance(p, str) and p.strip():
+            if cmd_name == "snap" or p.lower().endswith(_IMAGE_EXTS):
+                return p.strip()
+
+    if stdout_text:
+        m = _ATTACHED_SHOT_RE.search(stdout_text)
+        if m:
+            return m.group(1).strip()
+        if cmd_name == "snap":
+            first_line = stdout_text.splitlines()[0].strip()
+            m_snap = _SNAP_LINE_RE.match(first_line)
+            if m_snap:
+                return m_snap.group(1).strip()
+            if first_line.lower().endswith(_IMAGE_EXTS):
+                return first_line
+    return None
 
 
 def _strip_leading_iap(tokens: list[str]) -> list[str]:
@@ -207,6 +284,7 @@ def run_batch(
             "steps_total": 0,
             "steps_passed": 0,
             "elapsed_ms": 0.0,
+            "screenshots": [],
             "results": [],
         }
 
@@ -218,6 +296,7 @@ def run_batch(
         resolved_udid = resolved_dev.udid
 
     results: list[dict[str, Any]] = []
+    screenshots: list[str] = []
     passed = 0
     overall_ok = True
 
@@ -257,6 +336,7 @@ def run_batch(
                     break
                 continue
 
+            exec_tokens = _rewrite_batch_shorthand(tokens)
             full_argv: list[str] = ["--no-daemon"]
             if resolved_udid:
                 full_argv.extend(["-u", resolved_udid])
@@ -270,7 +350,7 @@ def run_batch(
                 full_argv.extend(["--timeout-scale", str(timeout_scale)])
             if step_json:
                 full_argv.append("--json")
-            full_argv.extend(tokens)
+            full_argv.extend(exec_tokens)
 
             out_buf = io.StringIO()
             err_buf = io.StringIO()
@@ -329,6 +409,11 @@ def run_batch(
                         entry["output"] = stdout_text
                 else:
                     entry["output"] = stdout_text
+            if step_ok:
+                shot_path = _extract_screenshot_path(exec_tokens[0], entry.get("data"), stdout_text)
+                if shot_path:
+                    entry["screenshot"] = shot_path
+                    screenshots.append(shot_path)
             if error_msg:
                 entry["error"] = error_msg
             elif err_buf.getvalue().strip():
@@ -348,5 +433,6 @@ def run_batch(
         "steps_total": len(steps),
         "steps_passed": passed,
         "elapsed_ms": round((time.perf_counter() - t_total) * 1000, 1),
+        "screenshots": screenshots,
         "results": results,
     }

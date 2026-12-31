@@ -2,6 +2,32 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.6.0] - 2026-12-31
+
+### Fixed (Physical WDA Stability & Daemon Cache Consistency)
+- **Automatic WDA session recovery on stale sessions and dropped connections (`backends/wda.py`, `daemon.py`, `wda_manager.py`)**:
+  - `WDABackend._request()` now detects expired/missing WDA sessions (`404` / `500` `"Session does not exist"` while leaving normal `no such element` 404s untouched) and dead HTTP keep-alive connections (`RemoteDisconnected`), rebuilds the WDA session once, and replays the request without burning the caller's retry budget.
+  - Added an `invalidate` Unix-socket command to `iap daemon` (`notify_daemon_invalidate(udid)`), called automatically by `wda start`, `wda stop`, and `wda restart` so the daemon never reuses a dead WDA connection.
+- **More reliable `iap wda stop` / `start` / `restart` (`wda_manager.py`, `cli.py`)**:
+  - `wda_stop()` catches `pymobiledevice3 developer dvt pkill` timeouts/failures and falls back to locating and terminating `WebDriverAgentRunner` processes via `xcrun devicectl`, waits for local helper PIDs to exit (sending `SIGKILL` if they refuse to exit), and reports `device_pkill_ok` and `devicectl_terminated_pids`.
+  - `wda_restart()` calls `wda_stop()` only once (`skip_stop=True` on `wda_start()`), avoiding races with a lingering port forwarder; `wda_start()` now fails fast and cleans up if the `usbmux forward` process exits early.
+- **WDA wedge cooldown and `iap tree --auto-recover` (`backends/wda.py`, `actions.py`, `cli.py`)**:
+  - When WDA `GET /source` or `GET /screenshot` times out on video or heavy-animation screens, `WDABackend` raises a structured `BackendError(code="wda_wedged")` and enters a short cooldown (`IAP_WDA_COOLDOWN_SEC`, default 15s). During cooldown, `screenshot()` skips WDA HTTP and goes directly to the faster DVT screenshot fallback (`screenshot_reason="wda_cooldown"`), and `iap snap --som` skips the wedged tree lookup with a clear warning.
+  - Added `iap tree --auto-recover` on physical devices to restart WDA, clear the cached backend, and retry the tree lookup once when WDA is wedged.
+
+### Added (Launch Arguments, Bundle-ID Syslog, Health Checks & Batch Ergonomics)
+- **Launch arguments and `--env-file` in `iap open` / `iap launch` (`device.py`, `backends/`, `actions.py`, `cli.py`)**:
+  - Added repeatable `--arg <value>`, `--args-json '<json array>'`, and `--env-file <path>` (inline `--env` overrides matching keys from `--env-file`; `--arg` appends after `--args-json`).
+  - Forwards launch arguments via `xcrun devicectl device process launch ... -- <args...>` on physical iOS 17+ devices (refusing silent fallback to DVT when launch arguments are provided) and `xcrun simctl launch` on Simulators; rejects launch arguments for URL targets.
+- **`iap syslog --bundle-id <bundle_id>` and `Executable` in `iap app-info` (`device.py`, `actions.py`, `cli.py`)**:
+  - Resolves `CFBundleExecutable` automatically on both Simulators (`Info.plist` / `simctl listapps`) and physical devices (`pymobiledevice3 apps list` / `devicectl`), so you no longer need to look up a binary's process name manually before filtering logs.
+  - `iap app-info` now displays the resolved `Executable` name.
+- **Scriptable `--check` exit codes for `daemon status` and `wda status` (`cli.py`)**:
+  - Added `--check` to `iap daemon status` and `iap wda status`, returning exit code `1` when stopped or unreachable (including when invoked through `iap daemon`), and clarified stopped/unreachable text so it never contains `"running"`.
+- **CLI and `iap batch` ergonomics (`cli.py`, `batch.py`, `README.md`, `skills/ios-autopilot/SKILL.md`)**:
+  - Added positional target shorthand for `iap wait "<label>"`, `wait-for` / `wait-gone` shorthands in `iap batch`, `--duration` alias for `iap swipe`, `--output` alias for `iap snap`, and helpful hints for common mistyped options (`--bundle`, `--args`, `--env-path`, `--timeout-ms`).
+  - `iap batch` now reports per-step and total `elapsed_ms`, collects `screenshots` paths produced by `snap` and `observe` steps, and supports `args`, `args_json`, `arg`, `env_file`, and `wait` fields in JSON step objects.
+
 ## [0.5.0] - 2026-12-28
 
 ### Fixed (P0 — Real-Device Reliability & Exit-Code Accuracy)

@@ -26,13 +26,13 @@ Use `iap` (`ios-autopilot`) to inspect UI trees, tap/type/swipe, manage simulato
    iap doctor
    iap devices
    ```
-2. Start the local Unix-socket daemon when running multiple sequential commands — it keeps `axe serve` (Simulator) and tuned WDA HTTP sessions (Physical) warm across calls:
+2. Start (or script-check) the local Unix-socket daemon when running multiple sequential commands — it keeps `axe serve` (Simulator) and tuned WDA HTTP sessions (Physical) warm across calls:
    ```bash
-   iap daemon start
+   iap daemon status --check || iap daemon start
    ```
-3. **Prefer `iap batch` for fixed multi-step flows** (launching an app, waiting, tapping, asserting) to eliminate repeated Agent round-trip latency:
+3. **Prefer `iap batch` for fixed multi-step flows** (launching an app, waiting, tapping, capturing screenshots) to eliminate repeated Agent round-trip latency. `iap batch` reports per-step timings (`elapsed_ms`), collects all generated `screenshots`, and supports `wait "Text"` / `wait-gone "Loading"` shorthands:
    ```bash
-   iap batch -u <UDID> -c "open --cold com.apple.Preferences; wait --label General; click --label General; tree -i"
+   iap batch -u <UDID> -c 'open --cold com.apple.Preferences; wait "General" --timeout 5; click --label General; snap -o /tmp/general.jpg'
    ```
 
 ## 3. Agent Speed & Architecture Rules (Real-Device Verified)
@@ -55,24 +55,26 @@ Real-device telemetry shows heavy-reasoning model thinking accounts for **76%–
    - Start with `iap tree -i` (or `iap observe -i`).
    - If `tree -i` returns 0 elements or misses custom UIKit list cells/action sheets (often exposed as `StaticText` or labeled `Group` without `.button` traits), **do NOT jump straight to screenshots** — run `iap tree --max 300` (without `-i`) first!
    - Only fall back to `iap snap --som` when the full non-`-i` tree still lacks the controls you need (games, WebViews, custom Canvas), or when verifying visual styling.
-2. **Dynamic video / live-feed / continuous-animation & massive-list pages (WDA anti-hang rule)**:
-   - On physical devices, calling `iap tree` / `iap observe` or semantic `iap click --label` directly on a playing video feed, continuously animating screen, or unfiltered multi-thousand-row list can trigger WDA `GET /source` 12s timeouts.
-   - Coordinate `iap click --xy` and `iap swipe` proactively use SpringBoard fast-touch mode by default on physical devices (opt-out with `IAP_WDA_FAST_INPUT=0`), so they never trigger the first-tap quiescence hang. Filter large lists first, or use `iap snap` (auto-falls back to DVT screenshot if WDA is blocked) + `iap click --xy X,Y` to navigate to a static screen before calling `iap tree`.
-   - If WDA ever becomes unresponsive after a heavy animation page, recover cleanly with `iap wda restart`.
+2. **Dynamic video / live-feed / continuous-animation & massive-list pages (WDA anti-hang & cooldown rule)**:
+   - On physical devices, calling `iap tree` / `iap observe` or semantic `iap click --label` directly on a playing video feed, continuously animating screen, or unfiltered multi-thousand-row list can trigger WDA `GET /source` 12s timeouts (returning structured `error_code: "wda_wedged"` in `--json` mode / `Error [wda_wedged]: ...` in human mode).
+   - Once WDA times out, `iap` enters a short wedge cooldown (`IAP_WDA_COOLDOWN_SEC`, default 15s) where `iap snap` short-circuits directly to fast DVT screenshots (and `snap --som` skips the blocked tree call with a warning) instead of stalling another 12s.
+   - Coordinate `iap click --xy` and `iap swipe` proactively use SpringBoard fast-touch mode by default on physical devices (opt-out with `IAP_WDA_FAST_INPUT=0`), so they never trigger the first-tap quiescence hang. Filter large lists first, or use `iap snap` + `iap click --xy X,Y` to navigate to a static screen before calling `iap tree`.
+   - WDA automatically recovers from stale 404 sessions and broken keep-alive connections; if WDA is genuinely wedged, pass `iap tree --auto-recover` to restart WDA and retry once, or run `iap wda restart` (which automatically invalidates cached daemon sessions).
 3. **Custom modals (`UIModalPresentationCustom`) & multi-window assertions**:
    - On iOS, custom modals and bottom sheets keep the underlying page's views alive in the accessibility tree, while debug builds often add floating FPS/debug `UIWindow` overlays.
    - `--top-window` (`iap tree --top-window`, `iap click --top-window`) automatically skips thin floating debug/HUD overlay windows and `iap click --top-window` falls back to all windows (`top_window_fallback=True`) if the top window has 0 matches. Use `--strict-top-window` when you strictly want to reject clicks outside the frontmost window.
-   - To assert a modal/sheet has closed, **always use `iap wait --label/--id "<unique modal control>" --gone`** — never assert that an underlying background button exists (it was already in the tree while the modal was open!).
-4. **Launch with environment variables & inspect installed app metadata**:
-   - Use `iap open --env '{"MOCK":"1"}' --restart <bundle_id>` (alias `iap launch`) to cleanly cold-launch with injected environment variables on both physical iOS 17+ (`devicectl`, works on both dev-signed and enterprise `get-task-allow=false` builds; safely performs `terminate -> sleep(1.0) -> launch` without `--terminate-existing`) and Simulators (`simctl` with automatic `SIMCTL_CHILD_` prefix).
-   - Use `iap app-info <bundle_id> [--key LSApplicationQueriesSchemes]` to inspect version, Entitlements (`get-task-allow`, `AppIdentifierPrefix`), and Info.plist keys (with 0-based list indices) in <1s without extracting the IPA.
+   - To assert a modal/sheet has closed, **always use `iap wait --label/--id "<unique modal control>" --gone`** (or `wait-gone "<unique modal control>"` inside `iap batch`) — never assert that an underlying background button exists (it was already in the tree while the modal was open!).
+4. **Launch with environment variables / launch arguments & inspect installed app metadata**:
+   - Use `iap open --env '{"MOCK":"1"}' --env-file env.json --arg -AppleLanguages --arg '(zh-Hans)' --restart <bundle_id>` (or `--args-json '["-AppleLanguages","(zh-Hans)"]'`, alias `iap launch`) to cleanly cold-launch with injected environment variables and launch arguments on both physical iOS 17+ (`devicectl`, works on both dev-signed and enterprise `get-task-allow=false` builds; safely performs `terminate -> sleep(1.0) -> launch` without `--terminate-existing`) and Simulators (`simctl` with automatic `SIMCTL_CHILD_` prefix). When both `--env-file` and `--env` are supplied, inline `--env` overrides matching keys; `--arg` appends after `--args-json`.
+   - Use `iap app-info <bundle_id> [--key LSApplicationQueriesSchemes]` to inspect version, executable name, Entitlements (`get-task-allow`, `AppIdentifierPrefix`), and Info.plist keys (with 0-based list indices) in <1s without extracting the IPA.
+   - Use `iap syslog --bundle-id <bundle_id>` to stream/query logs by bundle ID (automatically resolves `CFBundleExecutable` without manually looking up the process name).
 5. **Use `#if DEBUG` Bridge whenever the app exposes one**:
    - Check `iap bridge ping`. If reachable, jump directly to deep screens with `iap bridge route <path>` and assert app state with `iap bridge state` (~10ms).
 6. **Never hardcode `sleep` for page transitions**:
-   - Always use conditional polling: `iap wait --label "Tokyo" --timeout 10` or `iap click --label "Japan" --wait 5`.
+   - Always use conditional polling: `iap wait "Tokyo" --timeout 10` (positional shorthand for `--label`), `iap wait --id "done_btn" --timeout 10`, or `iap click --label "Japan" --wait 5`.
    - On slow hardware or CI, pass `--slow` (2x timeout) or `--timeout-scale 2.5`.
 7. **Stop-loss & circuit-breaker rule (never loop blindly)**:
-   - If the exact same UI action fails **2 times in a row**, STOP retrying blindly and switch to diagnosis (`iap tree --max 300`, `iap snap --som`, `iap syslog --process <App>`, `iap crash latest`, or `iap wda restart` / `iap daemon restart`).
+   - If the exact same UI action fails **2 times in a row**, STOP retrying blindly and switch to diagnosis (`iap tree --max 300`, `iap snap --som`, `iap syslog --bundle-id <bundle_id>`, `iap crash latest`, or `iap wda restart` / `iap daemon restart`).
    - In delegated fast-subagent loops, **3 failures on the same step triggers an immediate stop** and structured report back to the parent agent.
 
 ## 5. Physical WDA Operations & Session Cleanup
@@ -105,13 +107,15 @@ iap app-info com.example.app [--key LSApplicationQueriesSchemes]
 iap prep
 
 # Physical WDA lifecycle & crash inspection
-iap wda start / status / restart / stop
+iap wda start / restart / stop
+iap wda status [--check]   # exits 1 when unreachable with --check
 iap crash ls [--limit 20] [--process MyApp]
 iap crash latest [--process MyApp]
 
 # App lifecycle (alias: `iap launch`)
-iap open com.apple.Preferences [--cold] [--restart] [--env '{"API_ENV":"staging"}']
-iap launch com.example.app --restart --env '{"MOCK":"1"}'
+iap open com.apple.Preferences [--cold] [--restart] [--env '{"API_ENV":"staging"}'] [--env-file env.json]
+iap open com.example.app --restart --arg -AppleLanguages --arg '(zh-Hans)'
+iap launch com.example.app --restart --args-json '["--reset-state"]' --env '{"MOCK":"1"}'
 iap terminate com.apple.Preferences
 iap install path/to/App.app
 
@@ -124,9 +128,11 @@ iap sim container com.example.app
 iap tree -i
 iap tree --max 300
 iap tree --top-window
+iap tree --auto-recover
 iap observe -i
-iap snap --som -o /tmp/som.jpg
+iap snap --som --output /tmp/som.jpg
 iap state
+iap syslog --bundle-id com.example.app --duration 3 --lines 60
 iap syslog --process MyApp --duration 3 --lines 60
 
 # Interaction
@@ -136,10 +142,10 @@ iap click --label "Confirm" --top-window [--strict-top-window]
 iap click --id "search_field"
 iap click --xy 200,420
 iap type "Japan" --label "Search" --clear
-iap swipe up
+iap swipe up [--duration 400]
 iap scroll-to --label "About" --click
 iap key home
-iap wait --label "Tokyo" --timeout 10
+iap wait "Tokyo" --timeout 10
 iap wait --label "ModalTitle" --gone
 
 # Optional #if DEBUG in-app bridge (white-box)
@@ -147,7 +153,8 @@ iap bridge ping / state / reset
 iap bridge route /country -p code=JPN
 iap bridge call /debug/custom -X POST --body '{"flag":true}'
 
-# Speed multipliers
-iap daemon start / status / restart / reset / stop
-iap batch -u <UDID> -c "open --cold com.apple.Preferences; wait --label General; click --label General"
+# Speed multipliers & script health checks
+iap daemon start / restart / reset / stop
+iap daemon status [--check]   # exits 1 when stopped with --check
+iap batch -u <UDID> -c 'open --cold com.apple.Preferences; wait "General" --timeout 5; wait-gone "Loading"; click --label General; snap -o /tmp/out.jpg'
 ```

@@ -12,6 +12,7 @@ from typing import Any
 from .backends import BackendError, get_backend
 from .bridge import BridgeClient, BridgeError
 from .device import (
+    DeviceError,
     DeviceInfo,
     crash_latest,
     crash_list,
@@ -21,6 +22,7 @@ from .device import (
     physical_install,
     physical_terminate,
     pymobiledevice3_cmd,
+    resolve_bundle_executable,
     run_cmd,
     sim_install,
     sim_terminate,
@@ -113,15 +115,49 @@ def action_tree(
     include_containers: bool = False,
     top_window: bool = False,
     max_elements: int = 120,
+    auto_recover: bool = False,
 ) -> dict[str, Any]:
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    snap = be.get_tree(
-        interactive_only=interactive_only,
-        include_offscreen=include_offscreen,
-        include_containers=include_containers,
-        top_window=top_window,
-        max_elements=max_elements,
-    )
+    auto_recovered = False
+    try:
+        snap = be.get_tree(
+            interactive_only=interactive_only,
+            include_offscreen=include_offscreen,
+            include_containers=include_containers,
+            top_window=top_window,
+            max_elements=max_elements,
+        )
+    except BackendError as exc:
+        is_physical = getattr(device, "is_physical", device.kind == "physical")
+        is_wedged = getattr(exc, "code", None) == "wda_wedged" or "timed out" in str(exc).lower()
+        if auto_recover and is_physical and is_wedged:
+            from urllib.parse import urlparse
+
+            from .backends.base import invalidate_backend
+            from .wda_manager import wda_restart
+
+            raw_url = wda_url or os.environ.get("IAP_WDA_URL") or ""
+            port = 8100
+            if raw_url:
+                try:
+                    parsed_port = urlparse(raw_url).port
+                    if parsed_port:
+                        port = int(parsed_port)
+                except ValueError:
+                    port = 8100
+            wda_restart(device, port=port)
+            invalidate_backend(device.udid)
+            be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+            snap = be.get_tree(
+                interactive_only=interactive_only,
+                include_offscreen=include_offscreen,
+                include_containers=include_containers,
+                top_window=top_window,
+                max_elements=max_elements,
+            )
+            auto_recovered = True
+        else:
+            raise
     mode = "interactive" if interactive_only else ("top_window" if top_window else "full")
     save_element_cache(snap, mode=mode)
     data = snap.to_dict()
@@ -129,6 +165,8 @@ def action_tree(
     data["tier"] = be.tier
     if be.fallback_reason:
         data["fallback_reason"] = be.fallback_reason
+    if auto_recovered:
+        data["auto_recovered"] = True
     return data
 
 
@@ -143,31 +181,37 @@ def action_snap(
 ) -> dict[str, Any]:
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
     t0 = time.perf_counter()
+    som_warning: str | None = None
     with tempfile.NamedTemporaryFile(prefix="iap-raw-", suffix=".png", delete=False) as tf:
         raw_png = tf.name
     try:
         be.screenshot(raw_png)
         if som:
-            elements: list[UIElement] = []
-            sw, sh = be.get_screen_size()
-            try:
-                snap = be.get_tree(interactive_only=True)
-                save_element_cache(snap, mode="som")
-                elements = snap.elements
-                if snap.screen_width > 0 and snap.screen_height > 0:
-                    sw, sh = snap.screen_width, snap.screen_height
-            except BackendError:
-                pass
-            result = annotate_som(
-                raw_png,
-                elements=elements,
-                screen_width=sw,
-                screen_height=sh,
-                out_path=out_path,
-                max_width=max_width,
-                quality=quality,
-            )
-            result["som"] = True
+            if getattr(be, "is_wda_wedged", lambda: False)():
+                result = compress_screenshot(raw_png, out_path=out_path, max_width=max_width, quality=quality)
+                result["som"] = False
+                som_warning = "WDA cooldown active; skipped SoM overlay"
+            else:
+                elements: list[UIElement] = []
+                sw, sh = be.get_screen_size()
+                try:
+                    snap = be.get_tree(interactive_only=True)
+                    save_element_cache(snap, mode="som")
+                    elements = snap.elements
+                    if snap.screen_width > 0 and snap.screen_height > 0:
+                        sw, sh = snap.screen_width, snap.screen_height
+                except BackendError:
+                    pass
+                result = annotate_som(
+                    raw_png,
+                    elements=elements,
+                    screen_width=sw,
+                    screen_height=sh,
+                    out_path=out_path,
+                    max_width=max_width,
+                    quality=quality,
+                )
+                result["som"] = True
         else:
             result = compress_screenshot(raw_png, out_path=out_path, max_width=max_width, quality=quality)
             result["som"] = False
@@ -182,9 +226,14 @@ def action_snap(
     result["backend"] = be.name
     result["tier"] = be.tier
     result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    if som_warning:
+        result["warning"] = som_warning
     shot_via = getattr(be, "last_screenshot_via", None)
     if shot_via and shot_via != "wda":
         result["screenshot_via"] = shot_via
+    shot_reason = getattr(be, "last_screenshot_reason", None)
+    if shot_reason:
+        result["screenshot_reason"] = shot_reason
     if be.fallback_reason:
         result["fallback_reason"] = be.fallback_reason
     return result
@@ -291,7 +340,8 @@ def _with_large_list_timeout_hint(exc: BackendError) -> BackendError:
     low = msg.lower()
     hint = "超大列表或视频流请先筛选或改用 --xy"
     if ("timed out" in low or "get /source" in low) and hint not in msg:
-        return BackendError(f"{msg} ({hint})")
+        code = getattr(exc, "code", None)
+        return BackendError(f"{msg} ({hint})", code=code) if code is not None else BackendError(f"{msg} ({hint})")
     return exc
 
 
@@ -627,17 +677,26 @@ def action_open(
     cold: bool = False,
     restart: bool = False,
     env_vars: dict[str, str] | None = None,
+    launch_args: list[str] | None = None,
 ) -> dict[str, Any]:
+    norm_args = [str(a) for a in launch_args] if launch_args else None
     if env_vars and "://" in target:
         raise ValueError("--env cannot be used with a URL/deep link; pass a bundle ID instead.")
+    if norm_args and "://" in target:
+        raise DeviceError("Launch arguments (--arg / --args-json) cannot be used with URL targets.")
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    if restart or env_vars:
+    if restart or env_vars or norm_args:
         effective_restart = bool(restart or cold)
-        res = be.open_app(target, env=env_vars, restart=effective_restart)
+        if norm_args is not None:
+            res = be.open_app(target, env=env_vars, restart=effective_restart, args=norm_args)
+        else:
+            res = be.open_app(target, env=env_vars, restart=effective_restart)
         if cold and "://" not in target:
             res["cold_launch"] = True
         if effective_restart and "://" not in target:
             res["restarted"] = True
+        if norm_args:
+            res["args"] = norm_args
         return res
     if cold and "://" not in target:
         try:
@@ -753,11 +812,19 @@ def action_syslog(
     device: DeviceInfo,
     predicate: str | None = None,
     process: str | None = None,
+    bundle_id: str | None = None,
     last: str = "30s",
     lines: int = 80,
     duration: float = 3.0,
 ) -> dict[str, Any]:
     """Read recent unified logs from a Simulator or live-stream bounded logs from a physical iPhone."""
+    if process and bundle_id:
+        raise DeviceError("Cannot specify both --process and --bundle-id; use one or the other.")
+    resolved_bundle_id: str | None = None
+    if bundle_id is not None:
+        resolved_bundle_id = bundle_id.strip()
+        process = resolve_bundle_executable(device, resolved_bundle_id)
+
     eff_predicate = predicate
     if process:
         safe_proc = process.replace('"', '\\"')
@@ -776,7 +843,17 @@ def action_syslog(
             raise BackendError(f"Simulator log query failed: {(proc.stderr or proc.stdout).strip()}")
         raw_lines = proc.stdout.splitlines()
         tail = raw_lines[-lines:] if lines > 0 else raw_lines
-        return {"ok": True, "udid": device.udid, "predicate": eff_predicate, "count": len(tail), "lines": tail}
+        res: dict[str, Any] = {
+            "ok": True,
+            "udid": device.udid,
+            "predicate": eff_predicate,
+            "count": len(tail),
+            "lines": tail,
+        }
+        if resolved_bundle_id:
+            res["bundle_id"] = resolved_bundle_id
+            res["resolved_process"] = process
+        return res
 
     pmd3 = pymobiledevice3_cmd()
     if not pmd3:
@@ -823,7 +900,7 @@ def action_syslog(
                 pass
 
     tail = captured[-lines:] if lines > 0 else captured
-    return {
+    res = {
         "ok": True,
         "udid": device.udid,
         "streamed_sec": round(duration, 1),
@@ -831,3 +908,7 @@ def action_syslog(
         "count": len(tail),
         "lines": tail,
     }
+    if resolved_bundle_id:
+        res["bundle_id"] = resolved_bundle_id
+        res["resolved_process"] = process
+    return res

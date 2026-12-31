@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 import click
@@ -60,16 +61,47 @@ def _emit(ctx: click.Context, data: Any, text: str | None = None) -> None:
         click.echo(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def _fail(ctx: click.Context, exc: Exception) -> None:
+def _fail(
+    ctx: click.Context,
+    msg: Exception | str,
+    exit_code: int = 1,
+    code: str | None = None,
+) -> None:
+    err_code = code if code is not None else (getattr(msg, "code", None) if isinstance(msg, Exception) else None)
+    text = str(msg)
     if ctx.obj and ctx.obj.get("json_output"):
-        click.echo(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        payload: dict[str, Any] = {"ok": False, "error": text}
+        if err_code:
+            payload["error_code"] = err_code
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        click.echo(f"Error: {exc}", err=True)
-    raise click.exceptions.Exit(1)
+        prefix = f"Error [{err_code}]" if err_code else "Error"
+        click.echo(f"{prefix}: {text}", err=True)
+    raise click.exceptions.Exit(exit_code)
 
 
 def _device(ctx: click.Context):
     return resolve_device(ctx.obj.get("udid"))
+
+
+def _validate_env_object(parsed: Any, flag_name: str) -> dict[str, str]:
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"{flag_name} must be a JSON object mapping variable names to string values, e.g. '{{\"MOCK\": \"1\"}}'."
+        )
+    out: dict[str, str] = {}
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not k:
+            raise ValueError(f"{flag_name} keys must be non-empty strings.")
+        if isinstance(v, str):
+            out[k] = v
+        elif isinstance(v, bool):
+            out[k] = "true" if v else "false"
+        elif isinstance(v, (int, float)):
+            out[k] = str(v)
+        else:
+            raise ValueError(f"{flag_name} value for '{k}' must be a string (or scalar), got {type(v).__name__}.")
+    return out
 
 
 def _parse_env_json(raw: str | None) -> dict[str, str] | None:
@@ -79,27 +111,102 @@ def _parse_env_json(raw: str | None) -> dict[str, str] | None:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON for --env: {exc}") from exc
-    if not isinstance(parsed, dict):
+    return _validate_env_object(parsed, "--env")
+
+
+def _parse_env_file(path: str | None) -> dict[str, str] | None:
+    if path is None:
+        return None
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Could not read --env-file '{path}': {exc}") from exc
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in --env-file '{path}': {exc}") from exc
+    return _validate_env_object(parsed, "--env-file")
+
+
+def _parse_args_json(raw: str | None) -> list[str]:
+    if raw is None:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON for --args-json: {exc}") from exc
+    if not isinstance(parsed, list):
         raise ValueError(
-            "--env must be a JSON object mapping variable names to string values, e.g. '{\"MOCK\": \"1\"}'."
+            "--args-json must be a JSON array of launch arguments, e.g. '[\"-AppleLanguages\", \"(zh-Hans)\"]'."
         )
-    out: dict[str, str] = {}
-    for k, v in parsed.items():
-        if not isinstance(k, str) or not k:
-            raise ValueError("--env keys must be non-empty strings.")
-        if isinstance(v, str):
-            out[k] = v
-        elif isinstance(v, bool):
-            out[k] = "true" if v else "false"
-        elif isinstance(v, (int, float)):
-            out[k] = str(v)
+    out: list[str] = []
+    for idx, item in enumerate(parsed):
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, bool):
+            out.append("true" if item else "false")
+        elif isinstance(item, (int, float)):
+            out.append(str(item))
         else:
-            raise ValueError(f"--env value for '{k}' must be a string (or scalar), got {type(v).__name__}.")
+            raise ValueError(
+                f"--args-json item at index {idx} must be a string or scalar, got {type(item).__name__}."
+            )
     return out
 
 
-class _AliasedGroup(click.Group):
+class _HintedCommand(click.Command):
+    """Click Command that appends concise suggestions for common option name mistakes."""
+
+    _OPTION_HINTS: dict[str, tuple[str, ...]] = {
+        "--bundle": ("--bundle-id",),
+        "--bundleid": ("--bundle-id",),
+        "--args": ("--arg", "--args-json"),
+        "--env-path": ("--env-file",),
+        "--output": ("-o", "--out"),
+        "--out": ("-o", "--output"),
+        "--text": ("--label",),
+        "--timeout-ms": ("--timeout",),
+        "--duration": ("--duration-ms",),
+        "--proc": ("--process",),
+        "--pid": ("--process",),
+    }
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        try:
+            return super().parse_args(ctx, args)
+        except click.NoSuchOption as exc:
+            available = {
+                opt
+                for param in self.params
+                if isinstance(param, click.Option)
+                for opt in (*param.opts, *param.secondary_opts)
+            }
+            candidates = [
+                opt for opt in self._OPTION_HINTS.get(exc.option_name, ()) if opt in available
+            ]
+            if candidates:
+                hint = " / ".join(candidates)
+                raise click.UsageError(
+                    f"No such option: {exc.option_name}. Did you mean {hint}?",
+                    ctx=ctx,
+                ) from exc
+            raise
+
+
+class _HintedGroup(click.Group):
+    """Click Group whose subcommands use `_HintedCommand` for friendly option hints."""
+
+    command_class = _HintedCommand
+
+
+_HintedGroup.group_class = _HintedGroup
+
+
+class _AliasedGroup(_HintedGroup):
     """Click Group supporting convenient command aliases (e.g. `launch` -> `open`) and typo hints."""
+
+    command_class = _HintedCommand
+    group_class = _HintedGroup
 
     _ALIASES: dict[str, str] = {
         "launch": "open",
@@ -275,7 +382,7 @@ def cmd_apps(ctx: click.Context, filter_text: str | None, user_only: bool) -> No
             text = "\n".join(lines)
         _emit(ctx, res, text)
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("app-info")
@@ -316,6 +423,8 @@ def cmd_app_info(ctx: click.Context, bundle_id: str, keys: tuple[str, ...], app_
             f"Version    : {ver_str}",
             f"Type       : {res['type']} ({res['kind']}, via={res['via']}, {res['elapsed_ms']}ms)",
         ]
+        if res.get("executable"):
+            lines.append(f"Executable : {res['executable']}")
         if res.get("minimum_os_version"):
             lines.append(f"Min iOS    : {res['minimum_os_version']}")
         if signing.get("app_identifier_prefix"):
@@ -354,7 +463,7 @@ def cmd_app_info(ctx: click.Context, bundle_id: str, keys: tuple[str, ...], app_
 
         _emit(ctx, res, "\n".join(lines))
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("prep")
@@ -384,7 +493,7 @@ def cmd_prep(ctx: click.Context, reveal_dev_mode: bool, mount_ddi_flag: bool) ->
             lines.append(f"  - {s['step']}: {'OK' if s['ok'] else 'WARN'} {s.get('output', '')}".rstrip())
         _emit(ctx, results, "\n".join(lines))
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +506,12 @@ def cmd_prep(ctx: click.Context, reveal_dev_mode: bool, mount_ddi_flag: bool) ->
 @click.option("--include-containers", is_flag=True, help="Keep pure layout container Group/Other nodes with IDs.")
 @click.option("--top-window", is_flag=True, help="Focus only on the topmost non-empty Window (Modal/Sheet/Alert).")
 @click.option("--max", "max_elements", type=int, default=120, help="Maximum elements to display (0 = unlimited).")
+@click.option(
+    "--auto-recover",
+    is_flag=True,
+    default=False,
+    help="Restart WDA and retry once if WDA is wedged on a physical device.",
+)
 @click.pass_context
 def cmd_tree(
     ctx: click.Context,
@@ -405,6 +520,7 @@ def cmd_tree(
     include_containers: bool,
     top_window: bool,
     max_elements: int,
+    auto_recover: bool,
 ) -> None:
     """Dump the pruned, indexed iOS accessibility UI tree."""
     try:
@@ -417,13 +533,17 @@ def cmd_tree(
             include_containers=include_containers,
             top_window=top_window,
             max_elements=max_elements,
+            auto_recover=auto_recover,
         )
-        text = res["text"]
+        prefix_lines: list[str] = []
+        if res.get("auto_recovered"):
+            prefix_lines.append("[Auto-Recovered] WDA was wedged; restarted WDA and retried.")
         if res.get("fallback_reason"):
-            text = f"[Fallback {res.get('tier', '')}] {res['fallback_reason']}\n{text}"
+            prefix_lines.append(f"[Fallback {res.get('tier', '')}] {res['fallback_reason']}")
+        text = "\n".join([*prefix_lines, res["text"]]) if prefix_lines else res["text"]
         _emit(ctx, res, text)
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("observe")
@@ -467,7 +587,7 @@ def cmd_observe(
             )
         _emit(ctx, res, "\n".join(lines))
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("click")
@@ -536,7 +656,7 @@ def cmd_click(
             msg += f"\nWarning: {res['warning']}"
         _emit(ctx, res, msg)
     except (DeviceError, BackendError, ValueError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("type")
@@ -580,14 +700,14 @@ def cmd_type(
             msg += f"\nWarning: {res['warning']}"
         _emit(ctx, res, msg)
     except (DeviceError, BackendError, ValueError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("swipe")
 @click.argument("direction", required=False, default=None)
 @click.option("--from", "from_xy", default=None, help="Start point 'X,Y' in logical points.")
 @click.option("--to", "to_xy", default=None, help="End point 'X,Y' in logical points.")
-@click.option("--duration-ms", type=int, default=350, help="Swipe duration in milliseconds.")
+@click.option("--duration-ms", "--duration", "duration_ms", type=int, default=350, help="Swipe duration in milliseconds.")
 @click.pass_context
 def cmd_swipe(
     ctx: click.Context,
@@ -609,7 +729,7 @@ def cmd_swipe(
         )
         _emit(ctx, res, f"Swiped {res['from']} -> {res['to']} [{res['backend']}, {res['elapsed_ms']}ms]")
     except (DeviceError, BackendError, ValueError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("scroll-to")
@@ -651,7 +771,7 @@ def cmd_scroll_to(
             _emit(ctx, res, f"Not found after {res['swipes']} swipes ({res.get('reason')})")
             raise click.exceptions.Exit(1)
     except (DeviceError, BackendError, ValueError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("key")
@@ -668,7 +788,7 @@ def cmd_key(ctx: click.Context, key_name: str) -> None:
         )
         _emit(ctx, res, f"Pressed '{res['key']}' [{res['backend']}, {res['elapsed_ms']}ms]")
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("open")
@@ -685,20 +805,54 @@ def cmd_key(ctx: click.Context, key_name: str) -> None:
     default=None,
     help="JSON object of launch environment variables, e.g. '{\"API_ENV\": \"staging\"}'.",
 )
+@click.option(
+    "--env-file",
+    default=None,
+    help="Path to a UTF-8 JSON file containing launch environment variables (key/value object).",
+)
+@click.option(
+    "--arg",
+    "launch_args",
+    multiple=True,
+    help="Launch argument passed to the app process (repeatable).",
+)
+@click.option(
+    "--args-json",
+    default=None,
+    help='JSON array of launch arguments, e.g. \'["-AppleLanguages","(zh-Hans)"]\'.',
+)
 @click.pass_context
-def cmd_open(ctx: click.Context, target: str, cold: bool, restart: bool, env_json: str | None) -> None:
+def cmd_open(
+    ctx: click.Context,
+    target: str,
+    cold: bool,
+    restart: bool,
+    env_json: str | None,
+    env_file: str | None,
+    launch_args: tuple[str, ...],
+    args_json: str | None,
+) -> None:
     """Launch an app by bundle ID or open a URL/deep link (alias: `launch`)."""
     try:
-        parsed_env = _parse_env_json(env_json)
-        res = action_open(
-            _device(ctx),
-            target=target,
-            backend_pref=ctx.obj["backend"],
-            wda_url=ctx.obj["wda_url"],
-            cold=cold,
-            restart=restart,
-            env_vars=parsed_env,
-        )
+        file_env = _parse_env_file(env_file)
+        inline_env = _parse_env_json(env_json)
+        if file_env is not None or inline_env is not None:
+            merged_env: dict[str, str] | None = {**(file_env or {}), **(inline_env or {})}
+        else:
+            merged_env = None
+        merged_args = [*_parse_args_json(args_json), *list(launch_args)]
+
+        open_kwargs: dict[str, Any] = {
+            "backend_pref": ctx.obj["backend"],
+            "wda_url": ctx.obj["wda_url"],
+            "cold": cold,
+            "restart": restart,
+            "env_vars": merged_env,
+        }
+        if merged_args:
+            open_kwargs["launch_args"] = merged_args
+        res = action_open(_device(ctx), target=target, **open_kwargs)
+
         tags = [t for t in (res.get("backend"), f"via={res['via']}" if res.get("via") else None) if t]
         if res.get("restarted"):
             tags.append("restart")
@@ -707,9 +861,15 @@ def cmd_open(ctx: click.Context, target: str, cold: bool, restart: bool, env_jso
         env_keys = res.get("env_keys") or []
         if env_keys:
             tags.append(f"env={len(env_keys)} vars")
+        res_args = res.get("args") or merged_args
+        if res_args:
+            preview = " ".join(str(a) for a in res_args)
+            if len(preview) > 60:
+                preview = preview[:57] + "..."
+            tags.append(f"args={len(res_args)} ({preview})")
         _emit(ctx, res, f"Opened {target} [{', '.join(tags)}]")
     except (DeviceError, BackendError, ValueError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("terminate")
@@ -726,7 +886,7 @@ def cmd_terminate(ctx: click.Context, bundle_id: str) -> None:
         )
         _emit(ctx, res, f"Terminated {bundle_id} [{res.get('backend') or res.get('via', '')}]")
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("install")
@@ -738,10 +898,11 @@ def cmd_install(ctx: click.Context, app_path: str) -> None:
         res = action_install(_device(ctx), app_path)
         _emit(ctx, res, f"Installed {res['installed']} on {res['udid']}")
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("wait")
+@click.argument("target", required=False, default=None)
 @click.option("--label", "--text", "label", default=None, help="Wait for element with this label/text.")
 @click.option("--id", "identifier", default=None, help="Wait for element with this accessibilityIdentifier.")
 @click.option("--gone", is_flag=True, help="Wait until the element disappears instead of appearing.")
@@ -750,6 +911,7 @@ def cmd_install(ctx: click.Context, app_path: str) -> None:
 @click.pass_context
 def cmd_wait(
     ctx: click.Context,
+    target: str | None,
     label: str | None,
     identifier: str | None,
     gone: bool,
@@ -758,11 +920,16 @@ def cmd_wait(
 ) -> None:
     """Conditionally poll the UI tree until an element appears or disappears."""
     try:
+        eff_label = label
+        if target is not None:
+            if eff_label or identifier:
+                raise ValueError("Pass either a positional target or --label/--id, not both.")
+            eff_label = target
         res = action_wait(
             _device(ctx),
             backend_pref=ctx.obj["backend"],
             wda_url=ctx.obj["wda_url"],
-            label=label,
+            label=eff_label,
             identifier=identifier,
             gone=gone,
             timeout=timeout,
@@ -771,12 +938,12 @@ def cmd_wait(
         )
         _emit(ctx, res, f"Condition met after {res['polls']} polls ({res['elapsed_ms']}ms)")
     except (DeviceError, BackendError, ValueError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("snap")
 @click.option("--som", is_flag=True, help="Overlay numbered #N Set-of-Mark bounding boxes.")
-@click.option("-o", "--out", "out_path", default=None, help="Destination JPEG path.")
+@click.option("-o", "--out", "--output", "out_path", default=None, help="Destination JPEG path.")
 @click.option("--max-width", type=int, default=1080, help="Maximum output image width in pixels.")
 @click.option("--quality", type=int, default=72, help="JPEG compression quality (1-95).")
 @click.pass_context
@@ -798,11 +965,19 @@ def cmd_snap(
             max_width=max_width,
             quality=quality,
         )
-        extra = f", {res['marks']} marks" if som else ""
-        via = f", via={res['screenshot_via']}" if res.get("screenshot_via") else ""
-        _emit(ctx, res, f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}{via}, {res['elapsed_ms']}ms)")
+        extra = f", {res['marks']} marks" if res.get("som") and "marks" in res else ""
+        via_parts: list[str] = []
+        if res.get("screenshot_via"):
+            via_parts.append(f"via={res['screenshot_via']}")
+        if res.get("screenshot_reason"):
+            via_parts.append(f"reason={res['screenshot_reason']}")
+        via = f", {', '.join(via_parts)}" if via_parts else ""
+        msg = f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}{via}, {res['elapsed_ms']}ms)"
+        if res.get("warning"):
+            msg += f"\nWarning: {res['warning']}"
+        _emit(ctx, res, msg)
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("state")
@@ -830,11 +1005,12 @@ def cmd_state(ctx: click.Context) -> None:
         lines.append(f"Bridge : {'reachable' if br.get('reachable') else 'not running'} (127.0.0.1:{br.get('port')})")
         _emit(ctx, res, "\n".join(lines))
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.command("syslog")
 @click.option("--process", default=None, help="Filter logs by process name (shorthand for process == \"...\").")
+@click.option("--bundle-id", default=None, help="Filter logs by app bundle ID (resolves executable name automatically).")
 @click.option("--predicate", default=None, help="Unified log predicate (Simulator) or substring match (physical).")
 @click.option("--last", default="30s", help="Simulator lookback window (e.g. 30s, 2m).")
 @click.option("--duration", type=float, default=3.0, help="Physical live-stream capture duration in seconds.")
@@ -843,6 +1019,7 @@ def cmd_state(ctx: click.Context) -> None:
 def cmd_syslog(
     ctx: click.Context,
     process: str | None,
+    bundle_id: str | None,
     predicate: str | None,
     last: str,
     duration: float,
@@ -854,13 +1031,23 @@ def cmd_syslog(
             _device(ctx),
             predicate=predicate,
             process=process,
+            bundle_id=bundle_id,
             last=last,
             lines=lines,
             duration=duration,
         )
-        _emit(ctx, res, "\n".join(res.get("lines") or []))
+        log_lines = res.get("lines") or []
+        if res.get("resolved_process"):
+            header = (
+                f"# syslog bundle_id={res.get('bundle_id') or bundle_id} "
+                f"-> process={res['resolved_process']} ({len(log_lines)} lines)"
+            )
+            text = "\n".join([header, *log_lines])
+        else:
+            text = "\n".join(log_lines)
+        _emit(ctx, res, text)
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 # ---------------------------------------------------------------------------
@@ -954,13 +1141,19 @@ def cmd_wda_restart(ctx: click.Context, bundle_id: str | None, port: int, timeou
     """Stop stale WDA + forwarder and launch a fresh WDA session."""
     try:
         res = wda_restart(_device(ctx), bundle_id=bundle_id, port=port, timeout=timeout)
+        extras: list[str] = []
+        if res.get("devicectl_terminated_pids"):
+            extras.append(f"devicectl_terminated={res['devicectl_terminated_pids']}")
+        if res.get("device_pkill_ok") is False:
+            extras.append("device_pkill=False")
+        extra_str = f", {', '.join(extras)}" if extras else ""
         msg = (
             f"WDA restarted on http://127.0.0.1:{res['port']} ({res.get('bundle_id')}, "
-            f"xcuitest_pid={res.get('xcuitest_pid')}, forward_pid={res.get('forward_pid')})"
+            f"xcuitest_pid={res.get('xcuitest_pid')}, forward_pid={res.get('forward_pid')}{extra_str})"
         )
         _emit(ctx, res, msg)
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @grp_wda.command("stop")
@@ -970,27 +1163,40 @@ def cmd_wda_stop(ctx: click.Context, port: int) -> None:
     """Stop managed WDA runner, USB forwarder, and lingering on-device WDA processes."""
     try:
         res = wda_stop(_device(ctx), port=port)
-        _emit(ctx, res, f"WDA stopped (killed_local={res['killed_local_pids']}, device_pkill={res['device_pkill_ok']})")
+        parts = [f"killed_local={res['killed_local_pids']}", f"device_pkill={res['device_pkill_ok']}"]
+        if res.get("devicectl_terminated_pids"):
+            parts.append(f"devicectl_terminated={res['devicectl_terminated_pids']}")
+        elif res.get("device_pkill_ok") is False:
+            err = res.get("device_pkill_error")
+            parts.append(f"pkill_warn={err}" if err else "pkill_warn=unverified")
+        _emit(ctx, res, f"WDA stopped ({', '.join(parts)})")
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @grp_wda.command("status")
 @click.option("--port", type=int, default=8100, help="Local forwarded port (default: 8100).")
+@click.option("--check", is_flag=True, default=False, help="Exit with code 1 if WDA is not reachable.")
 @click.pass_context
-def cmd_wda_status(ctx: click.Context, port: int) -> None:
+def cmd_wda_status(ctx: click.Context, port: int, check: bool) -> None:
     """Check managed WDA PIDs and `/status` reachability."""
     try:
         res = wda_status(_device(ctx), port=port)
-        state = "reachable" if res["reachable"] else "not reachable"
-        _emit(
-            ctx,
-            res,
-            f"WDA {state} on http://127.0.0.1:{res['port']} "
-            f"(xcuitest_alive={res['xcuitest_alive']}, forward_alive={res['forward_alive']})",
-        )
+        if res.get("reachable"):
+            msg = (
+                f"WDA reachable on http://127.0.0.1:{res['port']} "
+                f"(xcuitest_alive={res['xcuitest_alive']}, forward_alive={res['forward_alive']})"
+            )
+        else:
+            msg = (
+                f"WDA stopped / unreachable on http://127.0.0.1:{res['port']} "
+                f"(xcuitest_alive={res['xcuitest_alive']}, forward_alive={res['forward_alive']})"
+            )
+        _emit(ctx, res, msg)
+        if check and not res.get("reachable"):
+            raise click.exceptions.Exit(1)
     except (DeviceError, BackendError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 # ---------------------------------------------------------------------------
@@ -1183,12 +1389,18 @@ def cmd_batch(
             badge = "OK  " if r["ok"] else "FAIL"
             detail = r.get("output") or r.get("error") or ""
             first = detail.splitlines()[0] if detail else ""
+            shot = r.get("screenshot")
+            if shot and shot not in first:
+                first = f"{first} [screenshot: {shot}]".strip()
             lines.append(f"  [{r['step']}] {badge} {' '.join(r['cmd'])} ({r['elapsed_ms']}ms) {first}".rstrip())
+        shots = res.get("screenshots") or []
+        if shots:
+            lines.append(f"Screenshots ({len(shots)}): {', '.join(shots)}")
         _emit(ctx, res, "\n".join(lines))
         if not res["ok"]:
             raise click.exceptions.Exit(1)
     except (DeviceError, BackendError, ValueError, json.JSONDecodeError) as exc:
-        _fail(ctx, exc)
+        _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
 @cli.group("daemon")
@@ -1211,8 +1423,9 @@ def cmd_daemon_start(ctx: click.Context, idle_timeout: int, foreground: bool) ->
 
 
 @grp_daemon.command("status")
+@click.option("--check", is_flag=True, default=False, help="Exit with code 1 if the daemon is not running.")
 @click.pass_context
-def cmd_daemon_status(ctx: click.Context) -> None:
+def cmd_daemon_status(ctx: click.Context, check: bool) -> None:
     """Check whether the local daemon is running."""
     res = daemon_status()
     if res.get("running"):
@@ -1221,8 +1434,10 @@ def cmd_daemon_status(ctx: click.Context) -> None:
             f"requests={res.get('requests_served')}, cached={res.get('cached_backends')})"
         )
     else:
-        msg = f"Daemon not running (socket={res['socket']})"
+        msg = f"Daemon stopped (socket={res['socket']})"
     _emit(ctx, res, msg)
+    if check and not res.get("running"):
+        raise click.exceptions.Exit(1)
 
 
 @grp_daemon.command("restart")

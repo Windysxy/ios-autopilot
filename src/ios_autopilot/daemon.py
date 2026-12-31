@@ -24,6 +24,9 @@ from typing import Any
 
 DEFAULT_IDLE_TIMEOUT = 1800  # 30 minutes
 
+_IN_DAEMON_SERVER = False
+_DAEMON_SERVER_THREAD_ID: int | None = None
+
 _FORWARDED_ENV_VARS = (
     "IAP_UDID",
     "IOS_UDID",
@@ -33,6 +36,7 @@ _FORWARDED_ENV_VARS = (
     "IAP_WDA_TREE_TIMEOUT",
     "IAP_WDA_INPUT_TIMEOUT",
     "IAP_WDA_SCREENSHOT_TIMEOUT",
+    "IAP_WDA_COOLDOWN_SEC",
     "IAP_BRIDGE_PORT",
     "IAP_TIMEOUT_SCALE",
     "IAP_PMD3_TUNNEL",
@@ -97,6 +101,30 @@ def is_daemon_running(socket_path: str | None = None) -> bool:
         return False
     try:
         res = send_daemon_request({"action": "ping"}, socket_path=path, timeout=1.5)
+        return bool(res.get("ok"))
+    except Exception:
+        return False
+
+
+def notify_daemon_invalidate(udid: str | None = None, socket_path: str | None = None) -> bool:
+    """Invalidate cached backends in-process and notify any running daemon process."""
+    from .backends.base import invalidate_backend
+
+    invalidate_backend(udid)
+    if _IN_DAEMON_SERVER and (
+        _DAEMON_SERVER_THREAD_ID is None or _DAEMON_SERVER_THREAD_ID == threading.get_ident()
+    ):
+        return True
+
+    path = socket_path or default_socket_path()
+    if not os.path.exists(path):
+        return False
+    try:
+        res = send_daemon_request(
+            {"action": "invalidate", "udid": udid},
+            socket_path=path,
+            timeout=1.5,
+        )
         return bool(res.get("ok"))
     except Exception:
         return False
@@ -327,6 +355,12 @@ def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDL
         signal.signal(signal.SIGTERM, _handle_sigterm)
         signal.signal(signal.SIGINT, _handle_sigterm)
 
+    global _IN_DAEMON_SERVER, _DAEMON_SERVER_THREAD_ID
+    prev_in_daemon = _IN_DAEMON_SERVER
+    prev_thread_id = _DAEMON_SERVER_THREAD_ID
+    _IN_DAEMON_SERVER = True
+    _DAEMON_SERVER_THREAD_ID = threading.get_ident()
+
     try:
         while not stop_event.is_set():
             if idle_timeout > 0 and (time.monotonic() - last_active) >= idle_timeout:
@@ -357,6 +391,15 @@ def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDL
                         "cached_backends": backends.cached_backend_keys(),
                     }
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif action == "invalidate":
+                    udid = req.get("udid")
+                    backends.invalidate_backend(udid)
+                    resp = {
+                        "ok": True,
+                        "invalidated": udid or "all",
+                        "cached_backends": len(backends.cached_backend_keys()),
+                    }
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 elif action == "shutdown":
                     resp = {"ok": True, "pid": os.getpid()}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -374,6 +417,8 @@ def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDL
                     resp = {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Unknown daemon action: {action}\n"}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
     finally:
+        _IN_DAEMON_SERVER = prev_in_daemon
+        _DAEMON_SERVER_THREAD_ID = prev_thread_id
         try:
             backends.close_all_backends()
         except Exception:

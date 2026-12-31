@@ -14,6 +14,10 @@ from ..models import DeviceInfo, TreeSnapshot
 class BackendError(RuntimeError):
     """Raised when an automation backend cannot perform a requested operation."""
 
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class IOSBackend(ABC):
     """Unified interface implemented by Simulator, WDA, and CoreDevice backends."""
@@ -66,8 +70,9 @@ class IOSBackend(ABC):
         target: str,
         env: dict[str, str] | None = None,
         restart: bool = False,
+        args: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Launch a bundle ID (optionally with restart & env vars) or open a URL/deep link."""
+        """Launch a bundle ID (optionally with restart, env vars, & launch args) or open a URL/deep link."""
 
     def terminate_app(self, bundle_id: str) -> dict[str, Any]:
         """Terminate a running app by bundle ID."""

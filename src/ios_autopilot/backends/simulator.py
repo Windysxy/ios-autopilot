@@ -420,17 +420,20 @@ class SimulatorBackend(IOSBackend):
         target: str,
         env: dict[str, str] | None = None,
         restart: bool = False,
+        args: list[str] | None = None,
     ) -> dict[str, Any]:
         if "://" in target:
             if env:
                 raise BackendError("--env is only supported when launching an app bundle ID, not a URL.")
+            if args:
+                raise BackendError("--arg is only supported when launching an app bundle ID, not a URL.")
             res = sim_open_url(self.device.udid, target)
             res["backend"] = self.name
             return res
         if restart:
             sim_terminate(self.device.udid, target)
             time.sleep(0.5)
-        res = sim_launch(self.device.udid, target, env=env)
+        res = sim_launch(self.device.udid, target, args=args, env=env)
         res["backend"] = self.name
         if restart:
             res["restarted"] = True
