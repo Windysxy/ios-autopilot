@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import os
 import select
 import subprocess
 import tempfile
 import time
 from typing import Any
+
+from PIL import Image
 
 from .backends import BackendError, get_backend
 from .bridge import BridgeClient, BridgeError
@@ -27,9 +30,19 @@ from .device import (
     sim_install,
     sim_terminate,
 )
+from .device_lock import device_write_lock
 from .models import Bounds, UIElement
+from .stream import get_stream_manager
 from .ui_tree import format_tree_text, load_element_cache, save_element_cache
-from .vision import annotate_som, compress_screenshot
+from .vision import (
+    annotate_som,
+    compress_jpeg_bytes,
+    compress_screenshot,
+    load_ref_meta,
+    save_ref_meta,
+    wait_until_stable,
+)
+from .visual_ops import compute_mad, crop_click_roi, frame_fingerprint
 
 
 def _cache_stale_sec() -> float:
@@ -170,6 +183,259 @@ def action_tree(
     return data
 
 
+def _probe_fg_app(be: Any, timeout: float = 1.5, *, require_warm_session: bool = False) -> str | None:
+    """Best-effort fast foreground bundle ID probe; degrades gracefully to None when unavailable."""
+    if be is None:
+        return None
+    getter = getattr(be, "get_foreground_app", None)
+    if callable(getter):
+        try:
+            val = getter()
+            return str(val).strip() or None if val else None
+        except Exception:
+            return None
+    if getattr(be, "name", "") != "wda":
+        return None
+    if getattr(be, "is_wda_wedged", lambda: False)():
+        return None
+    if require_warm_session and not getattr(be, "_session_id", None):
+        return None
+    ensure_session = getattr(be, "_ensure_session", None)
+    req_fn = getattr(be, "_request", None)
+    if not callable(ensure_session) or not callable(req_fn):
+        return None
+    try:
+        sid = ensure_session()
+        resp = req_fn("GET", f"/session/{sid}/wda/activeAppInfo", timeout=timeout, retries=1)
+        val = resp.get("value") if isinstance(resp, dict) else None
+        if isinstance(val, dict):
+            bid = str(val.get("bundleId") or "").strip()
+            return bid or None
+    except Exception:
+        return None
+    return None
+
+
+def _capture_fresh_guard_frame(
+    device: DeviceInfo,
+    be: Any,
+) -> tuple[Image.Image, bytes | None, str, str | None]:
+    """Capture a fresh verification frame from FrameSlot (preferred) or backend screenshot fallback."""
+    slot = get_stream_manager().get_slot(device.udid)
+    if slot is not None:
+        frame = slot.get_latest(max_age_ms=1500.0)
+        if frame is not None:
+            return frame.to_image(), frame.jpeg_bytes, "stream_slot", frame.frame_id
+
+    with tempfile.NamedTemporaryFile(prefix="iap-guard-", suffix=".png", delete=False) as tf:
+        tmp_png = tf.name
+    try:
+        be.screenshot(tmp_png)
+        with Image.open(tmp_png) as opened:
+            img = opened.convert("RGB")
+        return img, None, "screenshot_fallback", None
+    finally:
+        try:
+            os.unlink(tmp_png)
+        except OSError:
+            pass
+
+
+def _save_guard_change_image(
+    img: Image.Image,
+    jpeg_bytes: bytes | None,
+    out_path: str,
+    *,
+    max_width: int = 540,
+    quality: int = 60,
+    screen_size: tuple[int, int] | None = None,
+    fg_app: str | None = None,
+    frame_id: str | None = None,
+    udid: str | None = None,
+) -> str:
+    if jpeg_bytes is not None:
+        info = compress_jpeg_bytes(jpeg_bytes, out_path=out_path, max_width=max_width, quality=quality)
+    else:
+        from .vision import _save_pil_jpeg
+
+        info = _save_pil_jpeg(img, out_path=out_path, max_width=max_width, quality=quality)
+    save_ref_meta(info["path"], screen_size=screen_size, fg_app=fg_app, frame_id=frame_id, udid=udid)
+    return info["path"]
+
+
+def _verify_click_guard(
+    device: DeviceInfo,
+    be: Any,
+    tap_x: int,
+    tap_y: int,
+    *,
+    guard_ref: str | None = None,
+    roi_radius: float = 0.08,
+    guard_threshold: float = 8.0,
+    on_change_out: str | None = None,
+    guard_app: str | None = None,
+    max_width: int = 540,
+    quality: int = 60,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Run TOCTOU pre-click verification (foreground bundle ID + local tap-centered ROI MAD).
+
+    Returns `(blocked_result, guard_summary)`. When `blocked_result` is not None, the caller
+    MUST abort the tap and emit `blocked_result`.
+    """
+    t0 = time.perf_counter()
+    ref_img: Image.Image | None = None
+    ref_screen_size: tuple[int, int] | None = None
+    ref_fg_app: str | None = None
+
+    if guard_ref is not None:
+        slot_frame = get_stream_manager().get_frame_by_id(guard_ref)
+        if slot_frame is not None:
+            ref_img = slot_frame.to_image()
+            ref_screen_size = slot_frame.screen_size
+        elif os.path.isfile(guard_ref):
+            with Image.open(guard_ref) as opened:
+                ref_img = opened.convert("RGB")
+            meta = load_ref_meta(guard_ref) or {}
+            ms = meta.get("screen_size")
+            if isinstance(ms, (list, tuple)) and len(ms) == 2:
+                try:
+                    sw, sh = int(ms[0]), int(ms[1])
+                    if sw > 0 and sh > 0:
+                        ref_screen_size = (sw, sh)
+                except (TypeError, ValueError):
+                    pass
+            if meta.get("fg_app"):
+                ref_fg_app = str(meta["fg_app"])
+        else:
+            raise ValueError(
+                f"Guard reference '{guard_ref}' not found as an active stream frame_id or existing file path."
+            )
+
+    screen_size = ref_screen_size
+    if screen_size is None:
+        try:
+            sw, sh = be.get_screen_size()
+            if sw > 0 and sh > 0:
+                screen_size = (int(sw), int(sh))
+        except Exception:
+            screen_size = None
+
+    # 1. Fast foreground bundle ID consistency check
+    expected_app = (guard_app or "").strip() or ref_fg_app
+    cur_app: str | None = None
+    if expected_app:
+        cur_app = _probe_fg_app(be, timeout=1.5)
+        if cur_app and cur_app != expected_app:
+            saved_path: str | None = None
+            fresh_frame_id: str | None = None
+            guard_source = "fg_app_probe"
+            if on_change_out:
+                try:
+                    fresh_img, fresh_jpeg, guard_source, fresh_frame_id = _capture_fresh_guard_frame(device, be)
+                    saved_path = _save_guard_change_image(
+                        fresh_img,
+                        fresh_jpeg,
+                        on_change_out,
+                        max_width=max_width,
+                        quality=quality,
+                        screen_size=screen_size,
+                        fg_app=cur_app,
+                        frame_id=fresh_frame_id,
+                        udid=device.udid,
+                    )
+                except Exception:
+                    saved_path = None
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            blocked: dict[str, Any] = {
+                "ok": False,
+                "blocked": True,
+                "error_code": "guard_fg_app_changed",
+                "error": f"Foreground app changed from '{expected_app}' to '{cur_app}'; click aborted.",
+                "expected_app": expected_app,
+                "current_app": cur_app,
+                "guard_source": guard_source,
+                "guard_elapsed_ms": elapsed_ms,
+                "on_change_path": saved_path,
+                "frame_id": fresh_frame_id,
+                "x": tap_x,
+                "y": tap_y,
+                "backend": be.name,
+            }
+            return blocked, {}
+
+    if ref_img is None:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        summary: dict[str, Any] = {
+            "passed": True,
+            "guard_source": "fg_app_probe",
+            "guard_elapsed_ms": elapsed_ms,
+        }
+        if expected_app:
+            summary["expected_app"] = expected_app
+            summary["current_app"] = cur_app
+        return None, summary
+
+    # 2. Local tap-centered ROI MAD verification (immune to background video motion outside tap ROI)
+    fresh_img, fresh_jpeg, guard_source, fresh_frame_id = _capture_fresh_guard_frame(device, be)
+    ref_crop, _ref_box = crop_click_roi(ref_img, tap_x, tap_y, screen_size, roi_radius=roi_radius)
+    cur_crop, cur_box = crop_click_roi(fresh_img, tap_x, tap_y, screen_size, roi_radius=roi_radius)
+
+    roi_mad = compute_mad(frame_fingerprint(ref_crop), frame_fingerprint(cur_crop))
+    full_mad = compute_mad(frame_fingerprint(ref_img), frame_fingerprint(fresh_img))
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    if roi_mad > float(guard_threshold):
+        saved_path = None
+        if on_change_out:
+            saved_path = _save_guard_change_image(
+                fresh_img,
+                fresh_jpeg,
+                on_change_out,
+                max_width=max_width,
+                quality=quality,
+                screen_size=screen_size,
+                fg_app=cur_app,
+                frame_id=fresh_frame_id,
+                udid=device.udid,
+            )
+        blocked = {
+            "ok": False,
+            "blocked": True,
+            "error_code": "guard_roi_changed",
+            "error": (
+                f"Click ROI changed before tap (roi_mad={roi_mad:.2f} > threshold={float(guard_threshold):.2f}); "
+                "click aborted."
+            ),
+            "roi_mad": round(roi_mad, 3),
+            "full_mad": round(full_mad, 3),
+            "guard_threshold": float(guard_threshold),
+            "roi_box": list(cur_box),
+            "guard_source": guard_source,
+            "guard_elapsed_ms": elapsed_ms,
+            "on_change_path": saved_path,
+            "frame_id": fresh_frame_id,
+            "x": tap_x,
+            "y": tap_y,
+            "backend": be.name,
+        }
+        return blocked, {}
+
+    summary = {
+        "passed": True,
+        "roi_mad": round(roi_mad, 3),
+        "full_mad": round(full_mad, 3),
+        "guard_threshold": float(guard_threshold),
+        "roi_box": list(cur_box),
+        "guard_source": guard_source,
+        "guard_elapsed_ms": elapsed_ms,
+        "frame_id": fresh_frame_id,
+    }
+    if expected_app:
+        summary["expected_app"] = expected_app
+        summary["current_app"] = cur_app
+    return None, summary
+
+
 def action_snap(
     device: DeviceInfo,
     backend_pref: str = "auto",
@@ -179,31 +445,87 @@ def action_snap(
     max_width: int = 1080,
     quality: int = 72,
 ) -> dict[str, Any]:
-    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
     t0 = time.perf_counter()
+    slot = get_stream_manager().get_slot(device.udid)
+    slot_frame = slot.get_latest(max_age_ms=1500.0) if slot is not None else None
+
+    be: Any = None
+    if slot_frame is not None and not som:
+        try:
+            be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+        except (BackendError, DeviceError):
+            be = None
+
+        result = compress_jpeg_bytes(
+            slot_frame.jpeg_bytes,
+            out_path=out_path,
+            max_width=max_width,
+            quality=quality,
+        )
+        result["som"] = False
+        result["ok"] = True
+        result["udid"] = device.udid
+        result["backend"] = be.name if be is not None else "stream_slot"
+        result["tier"] = be.tier if be is not None else "stream"
+        result["capture_backend"] = "stream_slot"
+        result["via"] = "stream_slot"
+        result["screenshot_via"] = "stream_slot"
+        result["frame_id"] = slot_frame.frame_id
+        result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+        screen_size = slot_frame.screen_size
+        if screen_size is None and be is not None:
+            try:
+                screen_size = be.get_screen_size()
+            except Exception:
+                screen_size = None
+        fg_app = _probe_fg_app(be, timeout=0.6, require_warm_session=True)
+        save_ref_meta(
+            result["path"],
+            screen_size=screen_size,
+            fg_app=fg_app,
+            frame_id=slot_frame.frame_id,
+            udid=device.udid,
+        )
+        return result
+
+    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
     som_warning: str | None = None
-    with tempfile.NamedTemporaryFile(prefix="iap-raw-", suffix=".png", delete=False) as tf:
-        raw_png = tf.name
+    used_stream_slot = False
+    frame_id: str | None = None
+    raw_suffix = ".jpg" if slot_frame is not None else ".png"
+    with tempfile.NamedTemporaryFile(prefix="iap-raw-", suffix=raw_suffix, delete=False) as tf:
+        raw_path = tf.name
     try:
-        be.screenshot(raw_png)
+        if slot_frame is not None:
+            with open(raw_path, "wb") as f:
+                f.write(slot_frame.jpeg_bytes)
+            used_stream_slot = True
+            frame_id = slot_frame.frame_id
+        else:
+            be.screenshot(raw_path)
+
+        screen_size: tuple[int, int] | None = slot_frame.screen_size if slot_frame is not None else None
         if som:
             if getattr(be, "is_wda_wedged", lambda: False)():
-                result = compress_screenshot(raw_png, out_path=out_path, max_width=max_width, quality=quality)
+                result = compress_screenshot(raw_path, out_path=out_path, max_width=max_width, quality=quality)
                 result["som"] = False
                 som_warning = "WDA cooldown active; skipped SoM overlay"
             else:
                 elements: list[UIElement] = []
                 sw, sh = be.get_screen_size()
+                screen_size = (sw, sh)
                 try:
                     snap = be.get_tree(interactive_only=True)
                     save_element_cache(snap, mode="som")
                     elements = snap.elements
                     if snap.screen_width > 0 and snap.screen_height > 0:
                         sw, sh = snap.screen_width, snap.screen_height
+                        screen_size = (sw, sh)
                 except BackendError:
                     pass
                 result = annotate_som(
-                    raw_png,
+                    raw_path,
                     elements=elements,
                     screen_width=sw,
                     screen_height=sh,
@@ -213,23 +535,43 @@ def action_snap(
                 )
                 result["som"] = True
         else:
-            result = compress_screenshot(raw_png, out_path=out_path, max_width=max_width, quality=quality)
+            result = compress_screenshot(raw_path, out_path=out_path, max_width=max_width, quality=quality)
             result["som"] = False
     finally:
         try:
-            os.unlink(raw_png)
+            os.unlink(raw_path)
         except OSError:
             pass
+
+    if screen_size is None:
+        try:
+            screen_size = be.get_screen_size()
+        except Exception:
+            screen_size = None
+    fg_app = _probe_fg_app(be, timeout=0.6, require_warm_session=True)
+    save_ref_meta(
+        result["path"],
+        screen_size=screen_size,
+        fg_app=fg_app,
+        frame_id=frame_id,
+        udid=device.udid,
+    )
 
     result["ok"] = True
     result["udid"] = device.udid
     result["backend"] = be.name
     result["tier"] = be.tier
     result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    if used_stream_slot:
+        result["capture_backend"] = "stream_slot"
+        result["via"] = "stream_slot"
+        result["screenshot_via"] = "stream_slot"
+        if frame_id:
+            result["frame_id"] = frame_id
     if som_warning:
         result["warning"] = som_warning
     shot_via = getattr(be, "last_screenshot_via", None)
-    if shot_via and shot_via != "wda":
+    if not used_stream_slot and shot_via and shot_via != "wda":
         result["screenshot_via"] = shot_via
     shot_reason = getattr(be, "last_screenshot_reason", None)
     if shot_reason:
@@ -248,6 +590,8 @@ def action_observe(
     top_window: bool = False,
     max_elements: int = 120,
     force_snap: bool = False,
+    max_width: int = 1080,
+    quality: int = 72,
 ) -> dict[str, Any]:
     """Capture UI tree and auto-fallback on non-standard UIKit lists or blind spots."""
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
@@ -314,6 +658,8 @@ def action_observe(
             backend_pref=backend_pref,
             wda_url=wda_url,
             som=bool(tree_data.get("elements")),
+            max_width=max_width,
+            quality=quality,
         )
     return result
 
@@ -360,103 +706,152 @@ def action_click(
     strict_top_window: bool = False,
     wait_timeout: float = 0.0,
     timeout_scale: float = 1.0,
+    wait_stable: bool = False,
+    roi: str | None = None,
+    max_ms: int = 850,
+    mad_threshold: float = 1.5,
+    out_path: str | None = None,
+    guard_ref: str | None = None,
+    roi_radius: float = 0.08,
+    guard_threshold: float = 8.0,
+    on_change_out: str | None = None,
+    guard_app: str | None = None,
+    max_width: int = 540,
+    quality: int = 60,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
-    t_total = time.perf_counter()
-    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+    with device_write_lock(device.udid, timeout=lock_timeout):
+        t_total = time.perf_counter()
+        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
 
-    if xy is not None:
-        x, y = _parse_xy(xy)
-        res = be.tap(x, y)
-        res["tap_elapsed_ms"] = res.get("elapsed_ms")
-        res["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
-        res["target"] = {"xy": [x, y]}
-        return res
-
-    if index is not None:
-        el, age_sec, cache_mode = _element_from_cache(device.udid, index)
-        if not el.bounds:
-            raise BackendError(f"Cached element [{index}] has no screen coordinates.")
-        cx, cy = el.bounds.center
-        res = be.tap(cx, cy)
-        res["tap_elapsed_ms"] = res.get("elapsed_ms")
-        res["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
-        res["target"] = el.to_dict()
-        res["from_cache_index"] = index
-        res["cache_mode"] = cache_mode
-        if age_sec is not None:
-            res["cache_age_sec"] = age_sec
-            if age_sec > _cache_stale_sec():
-                res["cache_stale"] = True
-                res["warning"] = (
-                    f"Element cache ({cache_mode}) is {age_sec:.0f}s old; if the screen changed, re-run `iap tree` before using --index."
+        def _perform_guarded_tap(tap_x: int, tap_y: int) -> dict[str, Any]:
+            guard_info: dict[str, Any] | None = None
+            if guard_ref is not None or guard_app is not None:
+                blocked, guard_info = _verify_click_guard(
+                    device,
+                    be,
+                    tap_x,
+                    tap_y,
+                    guard_ref=guard_ref,
+                    roi_radius=roi_radius,
+                    guard_threshold=guard_threshold,
+                    on_change_out=on_change_out,
+                    guard_app=guard_app,
+                    max_width=max_width,
+                    quality=quality,
                 )
-        return res
+                if blocked is not None:
+                    blocked["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
+                    return blocked
 
-    if not label and not identifier:
-        raise ValueError("Specify one of --index, --label/--text, --id, or --xy.")
+            tap_res = be.tap(tap_x, tap_y)
+            tap_res["tap_elapsed_ms"] = tap_res.get("elapsed_ms")
+            if guard_info is not None:
+                tap_res["guard"] = guard_info
+            if wait_stable:
+                ws = wait_until_stable(
+                    device,
+                    be,
+                    roi=roi,
+                    max_ms=max_ms,
+                    mad_threshold=mad_threshold,
+                    out_path=out_path,
+                    max_width=max_width,
+                    quality=quality,
+                )
+                tap_res["wait_stable"] = ws
+                if out_path and ws.get("path"):
+                    tap_res["screenshot"] = ws["path"]
+            tap_res["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
+            return tap_res
 
-    use_top_window = bool(top_window or strict_top_window)
+        if xy is not None:
+            x, y = _parse_xy(xy)
+            res = _perform_guarded_tap(x, y)
+            res["target"] = {"xy": [x, y]}
+            return res
 
-    def _fetch_tree(use_top: bool):
-        try:
-            return be.get_tree(interactive_only=False, top_window=use_top, max_elements=0)
-        except BackendError as exc:
-            raise _with_large_list_timeout_hint(exc) from exc
+        if index is not None:
+            el, age_sec, cache_mode = _element_from_cache(device.udid, index)
+            if not el.bounds:
+                raise BackendError(f"Cached element [{index}] has no screen coordinates.")
+            cx, cy = el.bounds.center
+            res = _perform_guarded_tap(cx, cy)
+            res["target"] = el.to_dict()
+            res["from_cache_index"] = index
+            res["cache_mode"] = cache_mode
+            if age_sec is not None:
+                res["cache_age_sec"] = age_sec
+                if age_sec > _cache_stale_sec():
+                    res["cache_stale"] = True
+                    res["warning"] = (
+                        f"Element cache ({cache_mode}) is {age_sec:.0f}s old; if the screen changed, re-run `iap tree` before using --index."
+                    )
+            return res
 
-    deadline = time.perf_counter() + max(0.0, wait_timeout) * max(0.1, timeout_scale)
-    tree_elapsed_ms = 0.0
-    while True:
-        # Full scan (`max_elements=0`) so bottom TabBars/Sheets are never truncated,
-        # and DO NOT overwrite the user's `--index` cache from explicit `tree`/`observe`.
-        t_tree = time.perf_counter()
-        snap = _fetch_tree(use_top_window)
-        tree_elapsed_ms += (time.perf_counter() - t_tree) * 1000.0
-        matches = _match_elements(
-            snap.elements,
-            label=label,
-            identifier=identifier,
-            exact=exact,
-            clickable_only=clickable_only,
-        )
-        used_top_window_fallback = False
-        if not matches and use_top_window and not strict_top_window and snap.window_count > 1:
-            t_fb = time.perf_counter()
-            fb_snap = _fetch_tree(False)
-            tree_elapsed_ms += (time.perf_counter() - t_fb) * 1000.0
+        if not label and not identifier:
+            raise ValueError("Specify one of --index, --label/--text, --id, or --xy.")
+
+        use_top_window = bool(top_window or strict_top_window)
+
+        def _fetch_tree(use_top: bool):
+            try:
+                return be.get_tree(interactive_only=False, top_window=use_top, max_elements=0)
+            except BackendError as exc:
+                raise _with_large_list_timeout_hint(exc) from exc
+
+        deadline = time.perf_counter() + max(0.0, wait_timeout) * max(0.1, timeout_scale)
+        tree_elapsed_ms = 0.0
+        while True:
+            # Full scan (`max_elements=0`) so bottom TabBars/Sheets are never truncated,
+            # and DO NOT overwrite the user's `--index` cache from explicit `tree`/`observe`.
+            t_tree = time.perf_counter()
+            snap = _fetch_tree(use_top_window)
+            tree_elapsed_ms += (time.perf_counter() - t_tree) * 1000.0
             matches = _match_elements(
-                fb_snap.elements,
+                snap.elements,
                 label=label,
                 identifier=identifier,
                 exact=exact,
                 clickable_only=clickable_only,
             )
-            if matches:
-                used_top_window_fallback = True
-
-        if matches:
-            picked_idx = min(max(0, instance), len(matches) - 1)
-            chosen = matches[picked_idx]
-            if not chosen.bounds:
-                raise BackendError(
-                    f"Matched element '{chosen.display_label()}' has no tap coordinates (backend={be.name})."
+            used_top_window_fallback = False
+            if not matches and use_top_window and not strict_top_window and snap.window_count > 1:
+                t_fb = time.perf_counter()
+                fb_snap = _fetch_tree(False)
+                tree_elapsed_ms += (time.perf_counter() - t_fb) * 1000.0
+                matches = _match_elements(
+                    fb_snap.elements,
+                    label=label,
+                    identifier=identifier,
+                    exact=exact,
+                    clickable_only=clickable_only,
                 )
-            cx, cy = chosen.bounds.center
-            res = be.tap(cx, cy)
-            res["tap_elapsed_ms"] = res.get("elapsed_ms")
-            res["tree_elapsed_ms"] = round(tree_elapsed_ms, 1)
-            res["elapsed_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
-            res["target"] = chosen.to_dict()
-            res["match_count"] = len(matches)
-            res["picked_instance"] = picked_idx
-            if used_top_window_fallback:
-                res["top_window_fallback"] = True
-            return res
+                if matches:
+                    used_top_window_fallback = True
 
-        if time.perf_counter() >= deadline:
-            raise BackendError(
-                f"Element not found (label={label!r}, id={identifier!r}) on {device.name} ({be.name})."
-            )
-        time.sleep(0.25)
+            if matches:
+                picked_idx = min(max(0, instance), len(matches) - 1)
+                chosen = matches[picked_idx]
+                if not chosen.bounds:
+                    raise BackendError(
+                        f"Matched element '{chosen.display_label()}' has no tap coordinates (backend={be.name})."
+                    )
+                cx, cy = chosen.bounds.center
+                res = _perform_guarded_tap(cx, cy)
+                res["tree_elapsed_ms"] = round(tree_elapsed_ms, 1)
+                res["target"] = chosen.to_dict()
+                res["match_count"] = len(matches)
+                res["picked_instance"] = picked_idx
+                if used_top_window_fallback:
+                    res["top_window_fallback"] = True
+                return res
+
+            if time.perf_counter() >= deadline:
+                raise BackendError(
+                    f"Element not found (label={label!r}, id={identifier!r}) on {device.name} ({be.name})."
+                )
+            time.sleep(0.25)
 
 
 def action_type(
@@ -469,19 +864,22 @@ def action_type(
     identifier: str | None = None,
     clear: bool = False,
     verify: bool = True,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
-    if index is not None or label or identifier:
-        action_click(
-            device,
-            backend_pref=backend_pref,
-            wda_url=wda_url,
-            index=index,
-            label=label,
-            identifier=identifier,
-        )
-        time.sleep(0.15)
-    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    return be.type_text(content, clear=clear, verify=verify)
+    with device_write_lock(device.udid, timeout=lock_timeout):
+        if index is not None or label or identifier:
+            action_click(
+                device,
+                backend_pref=backend_pref,
+                wda_url=wda_url,
+                index=index,
+                label=label,
+                identifier=identifier,
+                lock_timeout=lock_timeout,
+            )
+            time.sleep(0.15)
+        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+        return be.type_text(content, clear=clear, verify=verify)
 
 
 def _direction_coords(direction: str, width: int, height: int) -> tuple[int, int, int, int]:
@@ -506,17 +904,43 @@ def action_swipe(
     from_xy: str | None = None,
     to_xy: str | None = None,
     duration_ms: int = 350,
+    wait_stable: bool = False,
+    roi: str | None = None,
+    max_ms: int = 850,
+    mad_threshold: float = 1.5,
+    out_path: str | None = None,
+    max_width: int = 540,
+    quality: int = 60,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
-    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    if from_xy and to_xy:
-        x1, y1 = _parse_xy(from_xy)
-        x2, y2 = _parse_xy(to_xy)
-    elif direction:
-        w, h = be.get_screen_size()
-        x1, y1, x2, y2 = _direction_coords(direction, w, h)
-    else:
-        raise ValueError("Provide either a direction (up/down/left/right) or --from X,Y --to X,Y.")
-    return be.swipe(x1, y1, x2, y2, duration_s=max(0.05, duration_ms / 1000.0))
+    with device_write_lock(device.udid, timeout=lock_timeout):
+        t0 = time.perf_counter()
+        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+        if from_xy and to_xy:
+            x1, y1 = _parse_xy(from_xy)
+            x2, y2 = _parse_xy(to_xy)
+        elif direction:
+            w, h = be.get_screen_size()
+            x1, y1, x2, y2 = _direction_coords(direction, w, h)
+        else:
+            raise ValueError("Provide either a direction (up/down/left/right) or --from X,Y --to X,Y.")
+        res = be.swipe(x1, y1, x2, y2, duration_s=max(0.05, duration_ms / 1000.0))
+        if wait_stable:
+            ws = wait_until_stable(
+                device,
+                be,
+                roi=roi,
+                max_ms=max_ms,
+                mad_threshold=mad_threshold,
+                out_path=out_path,
+                max_width=max_width,
+                quality=quality,
+            )
+            res["wait_stable"] = ws
+            if out_path and ws.get("path"):
+                res["screenshot"] = ws["path"]
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        return res
 
 
 def action_scroll_to(
@@ -528,91 +952,93 @@ def action_scroll_to(
     direction: str = "up",
     max_swipes: int = 8,
     click_found: bool = False,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
     if not label and not identifier:
         raise ValueError("Specify --label/--text or --id for scroll-to.")
 
-    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    prev_fp: tuple[str, ...] | None = None
+    with device_write_lock(device.udid, timeout=lock_timeout):
+        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+        prev_fp: tuple[str, ...] | None = None
 
-    for step in range(max_swipes + 1):
-        # Full scan (`max_elements=0`) without clobbering user's `--index` cache
-        snap = be.get_tree(interactive_only=False, max_elements=0)
-        screen_w = snap.screen_width
-        screen_h = snap.screen_height
-        if screen_w <= 0 or screen_h <= 0:
-            screen_w, screen_h = be.get_screen_size()
+        for step in range(max_swipes + 1):
+            # Full scan (`max_elements=0`) without clobbering user's `--index` cache
+            snap = be.get_tree(interactive_only=False, max_elements=0)
+            screen_w = snap.screen_width
+            screen_h = snap.screen_height
+            if screen_w <= 0 or screen_h <= 0:
+                screen_w, screen_h = be.get_screen_size()
 
-        # Filter out preloaded/cached off-screen cells whose center lies outside the visible viewport
-        visible_elements = [el for el in snap.elements if _is_in_visible_viewport(el, screen_w, screen_h)]
-        matches = _match_elements(visible_elements, label=label, identifier=identifier)
-        if matches:
-            chosen = matches[0]
-            res: dict[str, Any] = {
-                "ok": True,
-                "found": True,
-                "swipes": step,
-                "element": chosen.to_dict(),
-                "backend": be.name,
-            }
-            if click_found and chosen.bounds:
-                old_cx, old_cy = chosen.bounds.center
-                cx, cy = old_cx, old_cy
-                safe_margin = min(90, screen_h // 4) if screen_h > 0 else 0
-                if screen_h > 0 and (cy < safe_margin or cy > screen_h - safe_margin):
-                    swipe_x = max(1, screen_w // 2) if screen_w > 0 else cx
-                    delta = min(int(screen_h * 0.28), max(120, abs(cy - (screen_h // 2))))
-                    if cy < safe_margin:
-                        # Too close to status bar / notch: pull content down toward center
-                        start_y = int(screen_h * 0.35)
-                        end_y = min(int(screen_h * 0.80), start_y + delta)
-                    else:
-                        # Too close to bottom safe area / tab bar: push content up toward center
-                        start_y = int(screen_h * 0.65)
-                        end_y = max(int(screen_h * 0.20), start_y - delta)
-                    be.swipe(swipe_x, start_y, swipe_x, end_y, duration_s=0.30)
-                    time.sleep(0.25)
-                    nudge_snap = be.get_tree(interactive_only=False, max_elements=0)
-                    nw = nudge_snap.screen_width or screen_w
-                    nh = nudge_snap.screen_height or screen_h
-                    nudge_visible = [el for el in nudge_snap.elements if _is_in_visible_viewport(el, nw, nh)]
-                    nudge_matches = _match_elements(nudge_visible, label=label, identifier=identifier)
-                    if nudge_matches and nudge_matches[0].bounds:
-                        chosen = nudge_matches[0]
-                        res["element"] = chosen.to_dict()
-                        cx, cy = chosen.bounds.center
-                    res["safe_area_nudge"] = True
-                    res["nudged_from"] = [old_cx, old_cy]
-                    res["nudged_to"] = [cx, cy]
-                res["click"] = be.tap(cx, cy)
-            return res
+            # Filter out preloaded/cached off-screen cells whose center lies outside the visible viewport
+            visible_elements = [el for el in snap.elements if _is_in_visible_viewport(el, screen_w, screen_h)]
+            matches = _match_elements(visible_elements, label=label, identifier=identifier)
+            if matches:
+                chosen = matches[0]
+                res: dict[str, Any] = {
+                    "ok": True,
+                    "found": True,
+                    "swipes": step,
+                    "element": chosen.to_dict(),
+                    "backend": be.name,
+                }
+                if click_found and chosen.bounds:
+                    old_cx, old_cy = chosen.bounds.center
+                    cx, cy = old_cx, old_cy
+                    safe_margin = min(90, screen_h // 4) if screen_h > 0 else 0
+                    if screen_h > 0 and (cy < safe_margin or cy > screen_h - safe_margin):
+                        swipe_x = max(1, screen_w // 2) if screen_w > 0 else cx
+                        delta = min(int(screen_h * 0.28), max(120, abs(cy - (screen_h // 2))))
+                        if cy < safe_margin:
+                            # Too close to status bar / notch: pull content down toward center
+                            start_y = int(screen_h * 0.35)
+                            end_y = min(int(screen_h * 0.80), start_y + delta)
+                        else:
+                            # Too close to bottom safe area / tab bar: push content up toward center
+                            start_y = int(screen_h * 0.65)
+                            end_y = max(int(screen_h * 0.20), start_y - delta)
+                        be.swipe(swipe_x, start_y, swipe_x, end_y, duration_s=0.30)
+                        time.sleep(0.25)
+                        nudge_snap = be.get_tree(interactive_only=False, max_elements=0)
+                        nw = nudge_snap.screen_width or screen_w
+                        nh = nudge_snap.screen_height or screen_h
+                        nudge_visible = [el for el in nudge_snap.elements if _is_in_visible_viewport(el, nw, nh)]
+                        nudge_matches = _match_elements(nudge_visible, label=label, identifier=identifier)
+                        if nudge_matches and nudge_matches[0].bounds:
+                            chosen = nudge_matches[0]
+                            res["element"] = chosen.to_dict()
+                            cx, cy = chosen.bounds.center
+                        res["safe_area_nudge"] = True
+                        res["nudged_from"] = [old_cx, old_cy]
+                        res["nudged_to"] = [cx, cy]
+                    res["click"] = be.tap(cx, cy)
+                return res
 
-        fp = tuple(
-            f"{e.role}:{e.label}:{e.identifier}:{e.bounds.y if e.bounds else ''}"
-            for e in visible_elements[:40]
-        )
-        if prev_fp is not None and fp == prev_fp:
-            return {
-                "ok": False,
-                "found": False,
-                "swipes": step,
-                "reason": "reached_end_of_scroll",
-                "backend": be.name,
-            }
-        prev_fp = fp
+            fp = tuple(
+                f"{e.role}:{e.label}:{e.identifier}:{e.bounds.y if e.bounds else ''}"
+                for e in visible_elements[:40]
+            )
+            if prev_fp is not None and fp == prev_fp:
+                return {
+                    "ok": False,
+                    "found": False,
+                    "swipes": step,
+                    "reason": "reached_end_of_scroll",
+                    "backend": be.name,
+                }
+            prev_fp = fp
 
-        if step < max_swipes:
-            x1, y1, x2, y2 = _direction_coords(direction, screen_w, screen_h)
-            be.swipe(x1, y1, x2, y2, duration_s=0.35)
-            time.sleep(0.25)
+            if step < max_swipes:
+                x1, y1, x2, y2 = _direction_coords(direction, screen_w, screen_h)
+                be.swipe(x1, y1, x2, y2, duration_s=0.35)
+                time.sleep(0.25)
 
-    return {
-        "ok": False,
-        "found": False,
-        "swipes": max_swipes,
-        "reason": "max_swipes_exceeded",
-        "backend": be.name,
-    }
+        return {
+            "ok": False,
+            "found": False,
+            "swipes": max_swipes,
+            "reason": "max_swipes_exceeded",
+            "backend": be.name,
+        }
 
 
 def action_wait(
@@ -625,11 +1051,34 @@ def action_wait(
     timeout: float = 10.0,
     interval: float = 0.25,
     timeout_scale: float = 1.0,
+    wait_stable: bool = False,
+    roi: str | None = None,
+    max_ms: int = 850,
+    mad_threshold: float = 1.5,
+    out_path: str | None = None,
+    max_width: int = 540,
+    quality: int = 60,
 ) -> dict[str, Any]:
-    if not label and not identifier:
-        raise ValueError("Specify --label/--text or --id for wait.")
+    has_semantic = bool(label or identifier)
+    if not has_semantic and not wait_stable:
+        raise ValueError("Specify --label/--text, --id, or --wait-stable for wait.")
 
     be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+    if wait_stable and not has_semantic:
+        ws = wait_until_stable(
+            device,
+            be,
+            roi=roi,
+            max_ms=max_ms,
+            mad_threshold=mad_threshold,
+            out_path=out_path,
+            max_width=max_width,
+            quality=quality,
+        )
+        ws["udid"] = device.udid
+        ws["backend"] = be.name
+        return ws
+
     effective_timeout = max(0.2, timeout * max(0.1, timeout_scale))
     t0 = time.perf_counter()
     deadline = t0 + effective_timeout
@@ -642,7 +1091,7 @@ def action_wait(
         matches = _match_elements(snap.elements, label=label, identifier=identifier)
         satisfied = (len(matches) == 0) if gone else (len(matches) > 0)
         if satisfied:
-            return {
+            res: dict[str, Any] = {
                 "ok": True,
                 "matched": not gone,
                 "gone": gone,
@@ -651,6 +1100,25 @@ def action_wait(
                 "element": matches[0].to_dict() if matches else None,
                 "backend": be.name,
             }
+            if wait_stable:
+                ws = wait_until_stable(
+                    device,
+                    be,
+                    roi=roi,
+                    max_ms=max_ms,
+                    mad_threshold=mad_threshold,
+                    out_path=out_path,
+                    max_width=max_width,
+                    quality=quality,
+                )
+                res["wait_stable"] = ws
+                res["stable"] = bool(ws.get("stable"))
+                res["timed_out"] = bool(ws.get("timed_out"))
+                res["ok"] = bool(ws.get("stable"))
+                if out_path and ws.get("path"):
+                    res["screenshot"] = ws["path"]
+                res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            return res
         if time.perf_counter() >= deadline:
             raise BackendError(
                 f"Timed out after {effective_timeout:.1f}s waiting for "
@@ -664,9 +1132,11 @@ def action_key(
     key: str,
     backend_pref: str = "auto",
     wda_url: str | None = None,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
-    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    return be.press_key(key)
+    with device_write_lock(device.udid, timeout=lock_timeout):
+        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+        return be.press_key(key)
 
 
 def action_open(
@@ -678,42 +1148,44 @@ def action_open(
     restart: bool = False,
     env_vars: dict[str, str] | None = None,
     launch_args: list[str] | None = None,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
     norm_args = [str(a) for a in launch_args] if launch_args else None
     if env_vars and "://" in target:
         raise ValueError("--env cannot be used with a URL/deep link; pass a bundle ID instead.")
     if norm_args and "://" in target:
         raise DeviceError("Launch arguments (--arg / --args-json) cannot be used with URL targets.")
-    be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-    if restart or env_vars or norm_args:
-        effective_restart = bool(restart or cold)
-        if norm_args is not None:
-            res = be.open_app(target, env=env_vars, restart=effective_restart, args=norm_args)
-        else:
-            res = be.open_app(target, env=env_vars, restart=effective_restart)
+    with device_write_lock(device.udid, timeout=lock_timeout):
+        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+        if restart or env_vars or norm_args:
+            effective_restart = bool(restart or cold)
+            if norm_args is not None:
+                res = be.open_app(target, env=env_vars, restart=effective_restart, args=norm_args)
+            else:
+                res = be.open_app(target, env=env_vars, restart=effective_restart)
+            if cold and "://" not in target:
+                res["cold_launch"] = True
+            if effective_restart and "://" not in target:
+                res["restarted"] = True
+            if norm_args:
+                res["args"] = norm_args
+            return res
+        if cold and "://" not in target:
+            try:
+                be.terminate_app(target)
+            except Exception:
+                if device.kind == "simulator":
+                    sim_terminate(device.udid, target)
+                else:
+                    try:
+                        physical_terminate(device.udid, target)
+                    except Exception:
+                        pass
+            time.sleep(0.3)
+        res = be.open_app(target)
         if cold and "://" not in target:
             res["cold_launch"] = True
-        if effective_restart and "://" not in target:
-            res["restarted"] = True
-        if norm_args:
-            res["args"] = norm_args
         return res
-    if cold and "://" not in target:
-        try:
-            be.terminate_app(target)
-        except Exception:
-            if device.kind == "simulator":
-                sim_terminate(device.udid, target)
-            else:
-                try:
-                    physical_terminate(device.udid, target)
-                except Exception:
-                    pass
-        time.sleep(0.3)
-    res = be.open_app(target)
-    if cold and "://" not in target:
-        res["cold_launch"] = True
-    return res
 
 
 def action_app_info(
@@ -730,16 +1202,18 @@ def action_terminate(
     bundle_id: str,
     backend_pref: str = "auto",
     wda_url: str | None = None,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
-    if device.kind == "simulator":
-        res = sim_terminate(device.udid, bundle_id)
-        res["backend"] = "simulator"
-        return res
-    try:
-        be = get_backend(device, preference=backend_pref, wda_url=wda_url)
-        return be.terminate_app(bundle_id)
-    except Exception:
-        return physical_terminate(device.udid, bundle_id)
+    with device_write_lock(device.udid, timeout=lock_timeout):
+        if device.kind == "simulator":
+            res = sim_terminate(device.udid, bundle_id)
+            res["backend"] = "simulator"
+            return res
+        try:
+            be = get_backend(device, preference=backend_pref, wda_url=wda_url)
+            return be.terminate_app(bundle_id)
+        except Exception:
+            return physical_terminate(device.udid, bundle_id)
 
 
 def action_crash_list(

@@ -1,9 +1,9 @@
 """Physical device WebDriverAgent (WDA) lifecycle manager (`iap wda start/restart/stop/status`).
 
-Automates the 3-step physical WDA launch sequence:
+Automates the physical WDA launch sequence:
   1. Clean up stale `WebDriverAgentRunner-Runner` processes on the device
   2. Launch installed WDA via `pymobiledevice3 developer dvt xcuitest`
-  3. Forward device port 8100 to localhost via `pymobiledevice3 usbmux forward`
+  3. Forward device port 8100 (HTTP API) and port 9100 (MJPEG screen stream) via `pymobiledevice3 usbmux forward`
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -31,6 +32,50 @@ from .device import (
 from .models import DeviceInfo
 
 DEFAULT_WDA_BUNDLE_ID = "com.facebook.WebDriverAgentRunner.xctrunner"
+DEFAULT_WDA_MJPEG_PORT = 9100
+
+
+def _parse_port_env(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def resolve_mjpeg_port(port: int = 8100, mjpeg_port: int | None = None) -> int:
+    """Resolve the local forwarded MJPEG port for WDA's device-side port 9100."""
+    if mjpeg_port is not None and int(mjpeg_port) > 0:
+        return int(mjpeg_port)
+    env_port = _parse_port_env("IAP_WDA_MJPEG_PORT")
+    if env_port is not None:
+        return env_port
+    return DEFAULT_WDA_MJPEG_PORT if int(port) == 8100 else int(port) + 1000
+
+
+def get_wda_mjpeg_url(udid: str) -> str:
+    """Return the local WDA MJPEG stream URL for `udid`.
+
+    Precedence: `IAP_WDA_MJPEG_URL` > saved WDA state JSON `mjpeg_port` > `IAP_WDA_MJPEG_PORT` > 9100.
+    """
+    env_url = os.environ.get("IAP_WDA_MJPEG_URL", "").strip()
+    if env_url:
+        return env_url
+    state = _load_state(udid)
+    state_port = state.get("mjpeg_port")
+    if state_port is not None:
+        try:
+            p = int(state_port)
+            if p > 0:
+                return f"http://127.0.0.1:{p}/"
+        except (TypeError, ValueError):
+            pass
+    env_port = _parse_port_env("IAP_WDA_MJPEG_PORT")
+    eff_port = env_port if env_port is not None else DEFAULT_WDA_MJPEG_PORT
+    return f"http://127.0.0.1:{eff_port}/"
 
 
 def _state_path(udid: str) -> Path:
@@ -81,6 +126,14 @@ def _kill_pid(pid: int | None) -> bool:
             return False
 
 
+def _probe_tcp_port(port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _probe_wda_http(port: int, timeout: float = 1.2) -> bool:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -107,10 +160,17 @@ def discover_wda_bundle_id(device: DeviceInfo) -> str:
     return DEFAULT_WDA_BUNDLE_ID
 
 
-def wda_status(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
+def wda_status(device: DeviceInfo, port: int = 8100, mjpeg_port: int | None = None) -> dict[str, Any]:
     state = _load_state(device.udid)
     eff_port = int(state.get("port") or port)
+    state_mjpeg = state.get("mjpeg_port")
+    eff_mjpeg_port = (
+        int(mjpeg_port)
+        if mjpeg_port is not None
+        else (int(state_mjpeg) if state_mjpeg else resolve_mjpeg_port(port=eff_port))
+    )
     reachable = _probe_wda_http(eff_port)
+    mjpeg_pid = state.get("mjpeg_forward_pid")
     return {
         "ok": True,
         "udid": device.udid,
@@ -121,6 +181,10 @@ def wda_status(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
         "xcuitest_alive": _pid_alive(state.get("xcuitest_pid")),
         "forward_pid": state.get("forward_pid"),
         "forward_alive": _pid_alive(state.get("forward_pid")),
+        "mjpeg_port": eff_mjpeg_port,
+        "mjpeg_forward_pid": mjpeg_pid,
+        "mjpeg_forward_alive": _pid_alive(mjpeg_pid),
+        "mjpeg_url": f"http://127.0.0.1:{eff_mjpeg_port}/",
     }
 
 
@@ -181,7 +245,7 @@ def wda_stop(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
     """Stop managed WDA runner + port forwarder and kill stale on-device WDA processes."""
     state = _load_state(device.udid)
     killed_local: list[int] = []
-    for key in ("forward_pid", "xcuitest_pid"):
+    for key in ("mjpeg_forward_pid", "forward_pid", "xcuitest_pid"):
         pid = state.get(key)
         if _kill_pid(pid):
             killed_local.append(int(pid))
@@ -248,8 +312,9 @@ def wda_start(
     port: int = 8100,
     timeout: float = 25.0,
     skip_stop: bool = False,
+    mjpeg_port: int | None = None,
 ) -> dict[str, Any]:
-    """Clean stale WDA processes, launch installed WDA via pymobiledevice3, and forward port."""
+    """Clean stale WDA processes, launch installed WDA via pymobiledevice3, and forward ports 8100 & 9100."""
     if device.kind != "physical":
         raise DeviceError("`iap wda` manages WebDriverAgent on physical iPhones; Simulators use `axe serve` via `iap daemon`.")
 
@@ -260,8 +325,44 @@ def wda_start(
             "Install with `pip install 'ios-autopilot[device]'` or `uv tool install pymobiledevice3`."
         )
 
+    eff_mjpeg_port = resolve_mjpeg_port(port=port, mjpeg_port=mjpeg_port)
+
     if not skip_stop and _probe_wda_http(port):
-        st = wda_status(device, port=port)
+        state = _load_state(device.udid)
+        mjpeg_pid = state.get("mjpeg_forward_pid")
+        mjpeg_ok = (
+            int(state.get("mjpeg_port") or 0) == eff_mjpeg_port and _pid_alive(mjpeg_pid)
+        ) or _probe_tcp_port(eff_mjpeg_port)
+        spawned_mjpeg_proc: Any = None
+        if not mjpeg_ok:
+            log_dir = Path(tempfile.gettempdir()) / "ios-autopilot-wda"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", device.udid)
+            mjpeg_fwd_log_path = log_dir / f"{safe}-mjpeg-forward.log"
+            mjpeg_fwd_cmd = [*pmd3, "usbmux", "forward", "--udid", device.udid, str(eff_mjpeg_port), "9100"]
+            try:
+                with open(mjpeg_fwd_log_path, "wb") as mjpeg_log:
+                    spawned_mjpeg_proc = subprocess.Popen(
+                        mjpeg_fwd_cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=mjpeg_log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                state.setdefault("udid", device.udid)
+                state.setdefault("port", port)
+                state["mjpeg_port"] = eff_mjpeg_port
+                state["mjpeg_forward_pid"] = spawned_mjpeg_proc.pid
+                state["mjpeg_forward_log"] = str(mjpeg_fwd_log_path)
+                _save_state(device.udid, state)
+            except Exception:
+                spawned_mjpeg_proc = None
+
+        st = wda_status(device, port=port, mjpeg_port=eff_mjpeg_port)
+        if spawned_mjpeg_proc is not None and not st.get("mjpeg_forward_alive"):
+            st["mjpeg_forward_pid"] = spawned_mjpeg_proc.pid
+            st["mjpeg_forward_alive"] = spawned_mjpeg_proc.poll() is None
         st["already_running"] = True
         st["daemon_cache_invalidated"] = notify_daemon_invalidate(device.udid)
         return st
@@ -278,11 +379,16 @@ def wda_start(
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", device.udid)
     xc_log_path = log_dir / f"{safe}-xcuitest.log"
     fwd_log_path = log_dir / f"{safe}-forward.log"
+    mjpeg_fwd_log_path = log_dir / f"{safe}-mjpeg-forward.log"
 
     xc_cmd = [*pmd3, "developer", "dvt", "xcuitest", *pmd3_tunnel_args(device.udid), resolved_bundle]
     fwd_cmd = [*pmd3, "usbmux", "forward", "--udid", device.udid, str(port), "8100"]
+    mjpeg_fwd_cmd = [*pmd3, "usbmux", "forward", "--udid", device.udid, str(eff_mjpeg_port), "9100"]
 
-    with open(xc_log_path, "wb") as xc_log, open(fwd_log_path, "wb") as fwd_log:
+    mjpeg_fwd_proc: Any = None
+    with open(xc_log_path, "wb") as xc_log, open(fwd_log_path, "wb") as fwd_log, open(
+        mjpeg_fwd_log_path, "wb"
+    ) as mjpeg_log:
         xc_proc = subprocess.Popen(
             xc_cmd,
             stdin=subprocess.DEVNULL,
@@ -299,17 +405,36 @@ def wda_start(
             start_new_session=True,
             close_fds=True,
         )
+        try:
+            mjpeg_fwd_proc = subprocess.Popen(
+                mjpeg_fwd_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=mjpeg_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception as exc:
+            try:
+                mjpeg_log.write(f"mjpeg forward failed to start: {exc}\n".encode("utf-8"))
+            except OSError:
+                pass
+            mjpeg_fwd_proc = None
 
+    mjpeg_pid = mjpeg_fwd_proc.pid if mjpeg_fwd_proc is not None else None
     _save_state(
         device.udid,
         {
             "udid": device.udid,
             "bundle_id": resolved_bundle,
             "port": port,
+            "mjpeg_port": eff_mjpeg_port,
             "xcuitest_pid": xc_proc.pid,
             "forward_pid": fwd_proc.pid,
+            "mjpeg_forward_pid": mjpeg_pid,
             "xcuitest_log": str(xc_log_path),
             "forward_log": str(fwd_log_path),
+            "mjpeg_forward_log": str(mjpeg_fwd_log_path),
             "started_at": time.time(),
         },
     )
@@ -318,6 +443,7 @@ def wda_start(
     while time.perf_counter() < deadline:
         if _probe_wda_http(port, timeout=1.0):
             daemon_cache_invalidated = notify_daemon_invalidate(device.udid)
+            mjpeg_alive = bool(mjpeg_fwd_proc is not None and mjpeg_fwd_proc.poll() is None)
             return {
                 "ok": True,
                 "udid": device.udid,
@@ -325,6 +451,10 @@ def wda_start(
                 "bundle_id": resolved_bundle,
                 "xcuitest_pid": xc_proc.pid,
                 "forward_pid": fwd_proc.pid,
+                "mjpeg_port": eff_mjpeg_port,
+                "mjpeg_forward_pid": mjpeg_pid,
+                "mjpeg_forward_alive": mjpeg_alive,
+                "mjpeg_url": f"http://127.0.0.1:{eff_mjpeg_port}/",
                 "already_running": False,
                 "daemon_cache_invalidated": daemon_cache_invalidated,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
@@ -356,9 +486,18 @@ def wda_restart(
     bundle_id: str | None = None,
     port: int = 8100,
     timeout: float = 25.0,
+    mjpeg_port: int | None = None,
 ) -> dict[str, Any]:
     stop_res = wda_stop(device, port=port)
-    res = wda_start(device, bundle_id=bundle_id, port=port, timeout=timeout, skip_stop=True)
+    start_kwargs: dict[str, Any] = {
+        "bundle_id": bundle_id,
+        "port": port,
+        "timeout": timeout,
+        "skip_stop": True,
+    }
+    if mjpeg_port is not None:
+        start_kwargs["mjpeg_port"] = mjpeg_port
+    res = wda_start(device, **start_kwargs)
     invalidated = notify_daemon_invalidate(device.udid)
     res["restarted"] = True
     for key in ("killed_local_pids", "device_pkill_ok", "device_pkill_error", "devicectl_terminated_pids"):

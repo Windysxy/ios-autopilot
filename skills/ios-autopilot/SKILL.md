@@ -26,10 +26,11 @@ Use `iap` (`ios-autopilot`) to inspect UI trees, tap/type/swipe, manage simulato
    iap doctor
    iap devices
    ```
-2. Start (or script-check) the local Unix-socket daemon when running multiple sequential commands — it keeps `axe serve` (Simulator) and tuned WDA HTTP sessions (Physical) warm across calls:
+2. Start (or script-check) the local Unix-socket daemon when running multiple sequential commands — it keeps `axe serve` (Simulator), tuned WDA HTTP sessions (Physical), and optional low-overhead MJPEG screen streams warm across calls:
    ```bash
-   iap daemon status --check || iap daemon start
+   iap daemon status --check || iap daemon start --stream
    ```
+   When `--stream` is active (powered by WDA's forwarded port `9100` on physical iPhones, or bounded polling on Simulators), `iap snap` reads fresh frames directly from memory (`capture_backend="stream_slot"`), `--wait-stable` converges in milliseconds, `--guard-ref <frame_id>` prevents stale taps, and `iap record start` tees live frames to MP4 + 0-Token anomaly analysis without stalling the stream.
 3. **Prefer `iap batch` for fixed multi-step flows** (launching an app, waiting, tapping, capturing screenshots) to eliminate repeated Agent round-trip latency. `iap batch` reports per-step timings (`elapsed_ms`), collects all generated `screenshots`, and supports `wait "Text"` / `wait-gone "Loading"` shorthands:
    ```bash
    iap batch -u <UDID> -c 'open --cold com.apple.Preferences; wait "General" --timeout 5; click --label General; snap -o /tmp/general.jpg'
@@ -70,8 +71,11 @@ Real-device telemetry shows heavy-reasoning model thinking accounts for **76%–
    - Use `iap syslog --bundle-id <bundle_id>` to stream/query logs by bundle ID (automatically resolves `CFBundleExecutable` without manually looking up the process name).
 5. **Use `#if DEBUG` Bridge whenever the app exposes one**:
    - Check `iap bridge ping`. If reachable, jump directly to deep screens with `iap bridge route <path>` and assert app state with `iap bridge state` (~10ms).
-6. **Never hardcode `sleep` for page transitions**:
-   - Always use conditional polling: `iap wait "Tokyo" --timeout 10` (positional shorthand for `--label`), `iap wait --id "done_btn" --timeout 10`, or `iap click --label "Japan" --wait 5`.
+6. **Never hardcode `sleep` for page transitions — use conditional waits & `--wait-stable`**:
+   - For accessibility controls: `iap wait "Tokyo" --timeout 10`, `iap wait --id "done_btn" --timeout 10`, or `iap click --label "Japan" --wait 5`.
+   - For visual transitions / animations / opaque views: attach `--wait-stable --out /tmp/after.jpg` directly to `iap click` or `iap swipe` (or call `iap wait --wait-stable [--roi 0,0.1,1,0.8] --max-ms 850 --mad-threshold 1.5 -o /tmp/after.jpg`) so the exact converged final frame is saved with zero redundant capture.
+   - For coordinate taps after `iap snap --preset agent`: pass `--guard-ref <frame_id|path> --on-change-out /tmp/changed.jpg` to `iap click --xy X,Y`. This checks foreground bundle ID + local tap-centered ROI MAD under the per-device write lock (`device_busy` on contention), staying immune to background video motion while blocking stale taps (`error_code: "guard_roi_changed"` / `"guard_fg_app_changed"`, exit 1).
+   - For visual regression / flicker / black-white screen checks during multi-step flows: wrap the flow with `iap record start -o /tmp/flow.mp4` ... `iap record stop` (or analyze any MP4 offline with `iap record analyze /tmp/flow.mp4`) for 0-Token 48×48 grayscale anomaly detection.
    - On slow hardware or CI, pass `--slow` (2x timeout) or `--timeout-scale 2.5`.
 7. **Stop-loss & circuit-breaker rule (never loop blindly)**:
    - If the exact same UI action fails **2 times in a row**, STOP retrying blindly and switch to diagnosis (`iap tree --max 300`, `iap snap --som`, `iap syslog --bundle-id <bundle_id>`, `iap crash latest`, or `iap wda restart` / `iap daemon restart`).
@@ -106,8 +110,8 @@ iap apps --filter "Settings" [--user-only]
 iap app-info com.example.app [--key LSApplicationQueriesSchemes]
 iap prep
 
-# Physical WDA lifecycle & crash inspection
-iap wda start / restart / stop
+# Physical WDA lifecycle (forwards 8100 API + 9100 MJPEG) & crash inspection
+iap wda start [--mjpeg-port 9100] / restart / stop
 iap wda status [--check]   # exits 1 when unreachable with --check
 iap crash ls [--limit 20] [--process MyApp]
 iap crash latest [--process MyApp]
@@ -129,32 +133,42 @@ iap tree -i
 iap tree --max 300
 iap tree --top-window
 iap tree --auto-recover
-iap observe -i
+iap observe -i [--preset agent]
+iap snap --preset agent -o /tmp/agent.jpg
 iap snap --som --output /tmp/som.jpg
 iap state
 iap syslog --bundle-id com.example.app --duration 3 --lines 60
 iap syslog --process MyApp --duration 3 --lines 60
 
-# Interaction
+# Interaction, visual stability & TOCTOU click guard
 iap click --index 3
 iap click --label "General" --wait 5
 iap click --label "Confirm" --top-window [--strict-top-window]
 iap click --id "search_field"
-iap click --xy 200,420
+iap click --xy 200,420 --guard-ref /tmp/agent.jpg --on-change-out /tmp/changed.jpg --wait-stable -o /tmp/after.jpg
 iap type "Japan" --label "Search" --clear
-iap swipe up [--duration 400]
+iap swipe up [--duration 400] [--wait-stable -o /tmp/after_swipe.jpg]
 iap scroll-to --label "About" --click
 iap key home
 iap wait "Tokyo" --timeout 10
 iap wait --label "ModalTitle" --gone
+iap wait --wait-stable --roi 0,0.1,1,0.8 --max-ms 850 --mad-threshold 1.5 -o /tmp/settled.jpg
+
+# Screen recording & 0-Token temporal anomaly analysis
+iap record start -o /tmp/flow.mp4 [--max-size 540] [--fps 20]
+iap record status
+iap record stop [--analyze|--no-analyze]
+iap record analyze /tmp/flow.mp4
 
 # Optional #if DEBUG in-app bridge (white-box)
 iap bridge ping / state / reset
 iap bridge route /country -p code=JPN
 iap bridge call /debug/custom -X POST --body '{"flag":true}'
 
-# Speed multipliers & script health checks
-iap daemon start / restart / reset / stop
+# Speed multipliers, background streams & script health checks
+iap daemon start [--stream] [--stream-max-size 540] [--stream-fps 15]
+iap daemon stream start / status / stop
 iap daemon status [--check]   # exits 1 when stopped with --check
-iap batch -u <UDID> -c 'open --cold com.apple.Preferences; wait "General" --timeout 5; wait-gone "Loading"; click --label General; snap -o /tmp/out.jpg'
+iap daemon restart / reset / stop
+iap batch -u <UDID> -c 'open --cold com.apple.Preferences; wait "General" --timeout 5; wait-gone "Loading"; click --label General --wait-stable -o /tmp/out.jpg'
 ```

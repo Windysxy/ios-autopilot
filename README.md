@@ -14,7 +14,9 @@
 
 | 名词 / 缩写 | 通俗解释 |
 |---|---|
-| **WDA** (`WebDriverAgent`) | 开源的 iOS 自动化测试服务，套在苹果官方 `XCUITest` 框架上。需要用 Apple ID 签名装到真机上（免费个人账号也能签，每 7 天重签一次），启动后在手机上开一个本地 HTTP 接口（默认 `8100` 端口），可以读任意第三方 App 的界面控件树、点按和输入中文。 |
+| **WDA** (`WebDriverAgent`) | 开源的 iOS 自动化测试服务，套在苹果官方 `XCUITest` 框架上。需要用 Apple ID 签名装到真机上（免费个人账号也能签，每 7 天重签一次），启动后在手机上开一个本地 HTTP 接口（默认 `8100` 端口）和一个连续画面流端口（`9100`，MJPEG 格式），可以读任意第三方 App 的界面控件树、点按、输入中文和实时取帧。 |
+| **MAD 与 ROI** | **MAD**（平均绝对差）用来衡量两张 `48×48` 灰度缩略图每个像素亮度的平均变化（0 表示完全没动，255 表示全黑变全白）；**ROI**（Region of Interest，感兴趣区域）指只截取屏幕上某个局部框做对比，避免页面别处的视频播放或滚动字幕干扰判断。 |
+| **TOCTOU 防误点检查** | Time-of-Check to Time-of-Use 的缩写，指“刚截完图打算点按钮，下一毫秒弹窗或页面跳转把按钮顶掉了”。开启 `--guard-ref` 后，点击前会在锁内快速核对前台 App 和点击点周围一小块画面，变了就直接中止点击并返回最新画面。 |
 | **`AXe` 与 `axe serve`** | 面向 iOS 模拟器的开源轻量命令行工具（`cameroncooke/axe`），直接调 macOS 模拟器的无障碍和输入接口，完全不需要 Apple ID 和签名。`axe serve` 是它的常驻模式，避免每次命令都重新启动进程，实测快 5 倍以上。 |
 | **`xcrun simctl`** | Xcode 自带的模拟器官方命令行工具，用来开关模拟器、装卸 App、截屏、一键授予相机/相册/定位权限（跳过弹窗）以及查看 App 沙盒目录。 |
 | **`pymobiledevice3`** | 纯 Python 写的“iOS 版 `adb`”。支持 iOS 17+ 新的加密调试通道，可以做 USB 端口转发、安装 App、开启隐藏的开发者模式、挂载开发者镜像（DDI），甚至在没有签名装 WDA 时直接截屏和模拟坐标点击。 |
@@ -159,22 +161,23 @@ iap bridge reset
 | `iap app-info <bundle_id> [--key ...]` | 1 秒内直读真机或模拟器已装 App 的版本号、可执行进程名、签名权限（`get-task-allow`、`AppIdentifierPrefix`）及指定 `Info.plist` 字段（如 `--key LSApplicationQueriesSchemes` 带 0 起始索引） |
 | `iap prep` | 物理机显示开发者模式开关并挂载 DDI；模拟器自动开机 |
 | `iap tree [-i] [--top-window] [--auto-recover]` | 拉取并裁剪当前页面控件树，过滤纯布局容器、隐藏/屏幕外节点和 SwiftUI 负坐标残影；`--top-window` 会自动跳过 FPS/调试悬浮窗；真机加 `--auto-recover` 可在 WDA 卡死（`wda_wedged`）时自动重启 WDA 并重试一次 |
-| `iap observe [-i]` | 拉取控件树；自定义 UIKit 列表若 `-i` 返回 0 个可交互控件则自动回退完整文本树，真正盲区才补轻量 SoM 截图 |
-| `iap click --index/--label/--id/--xy` | 全量树匹配（不受 120 显示上限截断），支持 `--top-window`（0 命中自动回退全窗口）、`--strict-top-window`、`--wait`、多命中提示与缓存过期告警 |
+| `iap observe [-i] [--preset standard\|fast\|agent]` | 拉取控件树；自定义 UIKit 列表若 `-i` 返回 0 个可交互控件则自动回退完整文本树，真正盲区才补轻量 SoM 截图（支持用 `--preset agent` 输出 `540px`/质量 `60` 的小图） |
+| `iap click --index/--label/--id/--xy [--guard-ref <id\|path>] [--wait-stable]` | 全量树匹配（不受 120 显示上限截断），支持 `--top-window`、`--strict-top-window`、`--wait`、多命中提示与缓存过期告警；加 `--guard-ref` 可在点击前校验前台 App 与点击位置局部画面防误点（加 `--on-change-out` 保存变化后的画面）；加 `--wait-stable` 可在点击后等画面静止并保存最终帧 |
 | `iap type "文字" [--clear]` | 输入英文或中文（模拟器非 ASCII 粘贴后自动校验是否生效，失败会明确告警而非静默成功） |
-| `iap swipe up/down/left/right [--duration 350]` | 滑动屏幕，也支持 `--from X,Y --to X,Y` 以及 `--duration-ms` / `--duration`（毫秒） |
+| `iap swipe up/down/left/right [--duration 350] [--wait-stable]` | 滑动屏幕，也支持 `--from X,Y --to X,Y`、`--duration-ms` / `--duration`（毫秒）以及 `--wait-stable [--roi x,y,w,h] [-o final.jpg]` |
 | `iap scroll-to --label "..." [--click]` | 边滚动边全量查树（自动过滤屏幕外缓存行），到底自动停止；带 `--click` 若目标停在顶部状态栏或底部边缘，自动先居中微调再点 |
-| `iap wait ["文案" \| --label "..." \| --id "..."] [--gone]` | 条件轮询等待元素出现或消失（支持直接传位置参数如 `iap wait "登录" --timeout 5`，以及 `--slow` / `--timeout-scale`，不会覆盖 `--index` 缓存） |
-| `iap snap [--som] [-o/--out/--output path.jpg]` | 截一张轻量 JPEG 图，加 `--som` 自动叠加 `#N` 编号框；WDA 冷却期间自动跳过卡死的 WDA 截屏并改走系统通道快速出图 |
+| `iap wait ["文案" \| --label "..." \| --id "..."] [--gone] \| [--wait-stable]` | 条件轮询等待元素出现或消失，或直接传 `--wait-stable [--roi ...] [--max-ms 850] [--mad-threshold 1.5] [-o final.jpg]` 等待连续两帧画面收敛静止（超时返回退出码 1 和结构化 JSON） |
+| `iap snap [--som] [--preset standard\|fast\|agent] [-o/--out/--output path.jpg]` | 截一张轻量 JPEG 图（`agent` 预设为 `540px`/质量 `60`），加 `--som` 自动叠加 `#N` 编号框；若常驻进程已开启后台视频流，直接从内存最新帧取图，省去一次 WDA HTTP 截屏往返 |
+| `iap record start/stop/status` / `iap record analyze <mp4>` | 录制设备屏幕（常驻流开启时通过 `ffmpeg` 分流录制并同步做本地异常分析，未开流时自动回退直连 MJPEG 或模拟器 `simctl recordVideo`）；`record analyze` 离线检测转场、单帧闪烁、纯黑帧和纯白帧（不消耗大模型图片 Token） |
 | `iap open <bundle_id_or_url> [--cold] [--restart] [--env '<json>'] [--env-file env.json] [--arg ... \| --args-json '[...]']` | 启动指定 App（别名 `iap launch`）或打开 Deep Link；支持通过 `--env` / `--env-file` 注入启动环境变量（同时传入时 `--env` 覆盖文件里的同名项），支持可重复的 `--arg` 或 `--args-json` 传入启动参数；`--restart` 先强杀等待 1 秒再冷启，避开 `devicectl --terminate-existing` 偶发报错 |
 | `iap terminate <bundle_id>` | 跨端统一强杀 App（模拟器走 `simctl`，真机走 WDA / `devicectl`） |
-| `iap wda start/status [--check]/restart/stop` | 托管真机 WDA 生命周期（`pkill` 失败自动回退 `devicectl` 清理残留进程 → 拉起 WDA → `usbmux` 转发 8100，并自动刷新常驻进程缓存）；`status --check` 在不可达时返回退出码 1，方便脚本直接做健康检查 |
+| `iap wda start/status [--check]/restart/stop [--mjpeg-port 9100]` | 托管真机 WDA 生命周期（`pkill` 失败自动回退 `devicectl` 清理残留进程 → 拉起 WDA → `usbmux` 同时转发 `8100` 接口端口和 `9100` MJPEG 画面流端口，并自动刷新常驻进程缓存）；`status --check` 在不可达时返回退出码 1 |
 | `iap crash ls/latest [--process Name]` | 查看真机崩溃报告，自动区分真实 App Crash 与系统 Jetsam OOM |
 | `iap state` / `iap syslog [--process Name \| --bundle-id com.example.app]` | 查看后端层级、前台 App、桥接状态和系统日志；`syslog --bundle-id` 会自动把 Bundle ID 解析成可执行进程名再过滤日志 |
 | `iap bridge ping/state/route/reset/call` | 调用 App 内 `#if DEBUG` 本机 HTTP 调试口 |
 | `iap sim boot/shutdown/terminate/privacy/container` | 模拟器生命周期、权限一键授权和沙盒路径查询 |
 | `iap batch -c "..."` / `-f script.txt` | 单进程批量执行多条命令，支持分号、多行文本、JSON 数组和 `wait "文案"` / `wait-gone "加载中"` 简写；输出自带每步耗时和本次生成的全部截图路径汇总 |
-| `iap daemon start/status [--check]/restart/reset/stop` | 后台常驻 Unix Socket 进程，复用 `axe serve` 与 WDA 长连接；`status --check` 在未启动时输出 `Daemon stopped` 并返回退出码 1，方便脚本做启动前检查 |
+| `iap daemon start [--stream]/status [--check]/restart/reset/stop` / `iap daemon stream start\|stop\|status` | 后台常驻 Unix Socket 进程，复用 `axe serve` 与 WDA 长连接；加 `--stream` 可在后台持续维护低开销内存帧槽供 `snap`、`--wait-stable`、`--guard-ref` 和 `record` 共用；退出时自动清理所有后台流与录制任务 |
 
 ---
 

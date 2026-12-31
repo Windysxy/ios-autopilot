@@ -30,11 +30,11 @@ def _sim_dev() -> DeviceInfo:
 # ---------------------------------------------------------------------------
 
 
-def test_version_is_0_6_0() -> None:
-    assert ios_autopilot.__version__ == "0.6.0"
+def test_version_is_0_7_0() -> None:
+    assert ios_autopilot.__version__ == "0.7.0"
     res = CliRunner().invoke(cli, ["--version"])
     assert res.exit_code == 0
-    assert "0.6.0" in res.output
+    assert "0.7.0" in res.output
 
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,31 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.7.0] - 2026-12-31
+
+### Added
+- **Screenshot compression presets (`vision.py`, `cli.py`, `actions.py`)**:
+  - Added `--preset [standard|fast|agent]` (plus `--max-width` / `--quality` and `IAP_SNAP_PRESET`, `IAP_SNAP_MAX_WIDTH`, `IAP_SNAP_QUALITY` environment variables) to `iap snap` and `iap observe`.
+  - Presets map to `standard` (`1080px` / quality `72`), `fast` (`720px` / quality `70`), and `agent` (`540px` / quality `60`), keeping image files small enough for fast vision-model inspection.
+- **Background MJPEG screen stream & latest-frame memory slot (`wda_manager.py`, `stream.py`, `daemon.py`, `cli.py`)**:
+  - `iap wda start` / `restart` / `status` now also forwards WebDriverAgent's device-side MJPEG (Motion JPEG continuous image stream) port `9100` to localhost (configurable via `--mjpeg-port` or `IAP_WDA_MJPEG_PORT`), and `iap wda stop` terminates both port forwarders cleanly.
+  - Added `iap daemon start --stream` and `iap daemon stream start|stop|status` to run a single background reader thread per device (consuming WDA's port `9100` MJPEG stream on physical devices with exponential reconnect backoff, or gentle screenshot polling on Simulators).
+  - Incoming frames overwrite a fixed-size latest-frame slot (`FrameSlot`) with a 16-entry `frame_id` cache instead of growing an unbounded queue; `iap snap` reads fresh frames directly from memory (`capture_backend="stream_slot"`) without paying a WDA `/screenshot` HTTP roundtrip.
+- **Visual stability wait (`visual_ops.py`, `vision.py`, `actions.py`, `cli.py`)**:
+  - Added `--wait-stable`, `--roi <x,y,w,h>`, `--max-ms` (default `850`), `--mad-threshold` (default `1.5`), and `-o/--out` to `iap click`, `iap swipe`, and `iap wait`.
+  - Compares consecutive `48x48` grayscale frames using Mean Absolute Difference (MAD, average pixel brightness change `0..255`), cropped to the optional Region of Interest (`--roi`, normalized `0..1` or logical points). When `--out` is passed, saves the exact final converged frame without taking an extra screenshot.
+- **Pre-click screen-change guard (`actions.py`, `visual_ops.py`, `cli.py`)**:
+  - Added `--guard-ref <frame_id|path>`, `--roi-radius` (default `0.08`), `--guard-threshold` (default `8.0`), `--on-change-out <path>`, and `--guard-app <bundle_id>` to `iap click` to prevent clicking the wrong button if the screen changed between taking a screenshot and executing the click (a Time-of-Check to Time-of-Use, or TOCTOU, race).
+  - Checks foreground app bundle ID first (`error_code="guard_fg_app_changed"`), then compares only a small local box around the tap point (`error_code="guard_roi_changed"`), so moving video or tickers elsewhere on the screen do not cause false blocks. When blocked, exits with code `1` and writes the already-captured fresh frame to `--on-change-out` if specified.
+- **Screen recording & local temporal anomaly analysis (`stream.py`, `visual_ops.py`, `cli.py`)**:
+  - Added `iap record start`, `iap record stop`, `iap record status`, and `iap record analyze <mp4_path>`.
+  - When a daemon stream is running, `record start` tees frames into `ffmpeg` via a bounded drop-oldest queue (so encoding never stalls the live stream) while simultaneously running `TemporalAnalyzer` on `48x48` grayscale fingerprints; when no daemon stream is active, falls back to direct MJPEG recording (physical) or `xcrun simctl io recordVideo` (Simulator).
+  - `TemporalAnalyzer` and `record analyze` detect scene transitions (rising edges above MAD `8.0`), single-frame flashes, pure black frames (`mean < 12` and `std < 4`), and pure white frames (`mean > 248` and `std < 4`, avoiding false positives on bright UI pages with text) locally without sending video frames to an LLM.
+- **Single-device cross-process write mutex (`device_lock.py`, `actions.py`, `cli.py`)**:
+  - Protected mutating UI operations (`click`, `type`, `swipe`, `scroll-to`, `key`, `open`, `terminate`) with a re-entrant `fcntl.flock` write lock per device UDID (`IAP_LOCK_TIMEOUT`, default `10.0s`), returning structured `error_code="device_busy"` on timeout instead of interleaving taps from concurrent processes.
+- **Batch & daemon forwarding (`batch.py`, `daemon.py`)**:
+  - Added snake_case step aliases in `iap batch` for all new v0.7.0 options, forwarded all new `IAP_*` environment variables into `iap daemon`, exposed active `streams` and `recordings` in `iap daemon status`, and ensured daemon shutdown stops all active streams and recordings cleanly.
+
 ## [0.6.0] - 2026-12-31
 
 ### Fixed (Physical WDA Stability & Daemon Cache Consistency)

@@ -553,9 +553,10 @@ def test_wda_restart_spawns_fresh_wda_even_when_probe_initially_returns_true(
     assert res["restarted"] is True
     assert res["already_running"] is False
     assert res["killed_local_pids"] == [501]
-    assert len(spawned) == 2
+    assert len(spawned) == 3
     assert any("xcuitest" in cmd for cmd in spawned)
-    assert any("forward" in cmd for cmd in spawned)
+    assert any("forward" in cmd and "8100" in cmd for cmd in spawned)
+    assert any("forward" in cmd and "9100" in cmd for cmd in spawned)
 
 
 def test_wda_stop_waits_for_local_pids_and_sigkills_stubborn_process(

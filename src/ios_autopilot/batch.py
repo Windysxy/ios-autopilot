@@ -75,6 +75,27 @@ _FLAG_ALIASES = {
     "args_json": "--args-json",
     "key": "--key",
     "check": "--check",
+    "preset": "--preset",
+    "quality": "--quality",
+    "wait_stable": "--wait-stable",
+    "roi": "--roi",
+    "max_ms": "--max-ms",
+    "mad_threshold": "--mad-threshold",
+    "guard_ref": "--guard-ref",
+    "roi_radius": "--roi-radius",
+    "guard_threshold": "--guard-threshold",
+    "on_change_out": "--on-change-out",
+    "guard_app": "--guard-app",
+    "guard_pkg": "--guard-pkg",
+    "lock_timeout": "--lock-timeout",
+    "mjpeg_port": "--mjpeg-port",
+    "max_size": "--max-size",
+    "fps": "--fps",
+    "analyze": "--analyze",
+    "no_analyze": "--no-analyze",
+    "stream": "--stream",
+    "stream_max_size": "--stream-max-size",
+    "stream_fps": "--stream-fps",
 }
 
 
@@ -179,14 +200,16 @@ def _rewrite_batch_shorthand(tokens: list[str]) -> list[str]:
 
 def _extract_screenshot_path(cmd_name: str, data: Any, stdout_text: str) -> str | None:
     """Detect a screenshot path produced by a batch step (from JSON data or human output)."""
+    if cmd_name == "record":
+        return None
     if isinstance(data, dict):
         sp = data.get("screenshot_path")
-        if isinstance(sp, str) and sp.strip():
+        if isinstance(sp, str) and sp.strip() and sp.strip().lower().endswith(_IMAGE_EXTS):
             return sp.strip()
         sc = data.get("screenshot")
         if isinstance(sc, dict) and isinstance(sc.get("path"), str) and sc["path"].strip():
             return sc["path"].strip()
-        if isinstance(sc, str) and sc.strip():
+        if isinstance(sc, str) and sc.strip() and sc.strip().lower().endswith(_IMAGE_EXTS):
             return sc.strip()
         p = data.get("path")
         if isinstance(p, str) and p.strip():

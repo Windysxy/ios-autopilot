@@ -32,6 +32,8 @@ _FORWARDED_ENV_VARS = (
     "IOS_UDID",
     "IAP_BACKEND",
     "IAP_WDA_URL",
+    "IAP_WDA_MJPEG_PORT",
+    "IAP_WDA_MJPEG_URL",
     "IAP_WDA_FAST_INPUT",
     "IAP_WDA_TREE_TIMEOUT",
     "IAP_WDA_INPUT_TIMEOUT",
@@ -45,6 +47,10 @@ _FORWARDED_ENV_VARS = (
     "IAP_CACHE_STALE_SEC",
     "IAP_AXE_ROTATE_CALLS",
     "IAP_AXE_SLOW_MS",
+    "IAP_SNAP_PRESET",
+    "IAP_SNAP_MAX_WIDTH",
+    "IAP_SNAP_QUALITY",
+    "IAP_LOCK_TIMEOUT",
 )
 
 
@@ -145,9 +151,64 @@ def daemon_status(socket_path: str | None = None) -> dict[str, Any]:
             "idle_timeout_sec": res.get("idle_timeout_sec"),
             "requests_served": res.get("requests_served"),
             "cached_backends": res.get("cached_backends", []),
+            "streams": res.get("streams", {}),
+            "recordings": res.get("recordings", {}),
         }
     except Exception as exc:
         return {"ok": True, "running": False, "socket": path, "stale_error": str(exc)}
+
+
+def daemon_stream_start(
+    udid: str | None = None,
+    mjpeg_url: str | None = None,
+    max_size: int = 540,
+    fps: int = 15,
+    socket_path: str | None = None,
+) -> dict[str, Any]:
+    path = socket_path or default_socket_path()
+    if not is_daemon_running(path):
+        raise RuntimeError(f"Daemon is not running (socket={path}). Start it with `iap daemon start --stream`.")
+    return send_daemon_request(
+        {
+            "action": "stream_start",
+            "udid": udid,
+            "mjpeg_url": mjpeg_url,
+            "max_size": int(max_size),
+            "fps": int(fps),
+        },
+        socket_path=path,
+        timeout=15.0,
+    )
+
+
+def daemon_stream_stop(
+    udid: str | None = None,
+    socket_path: str | None = None,
+) -> dict[str, Any]:
+    path = socket_path or default_socket_path()
+    if not is_daemon_running(path):
+        raise RuntimeError(f"Daemon is not running (socket={path}).")
+    return send_daemon_request(
+        {"action": "stream_stop", "udid": udid},
+        socket_path=path,
+        timeout=10.0,
+    )
+
+
+def daemon_stream_status(
+    udid: str | None = None,
+    socket_path: str | None = None,
+) -> dict[str, Any]:
+    path = socket_path or default_socket_path()
+    if not is_daemon_running(path):
+        return {"ok": True, "daemon_running": False, "streams": {}}
+    res = send_daemon_request(
+        {"action": "stream_status", "udid": udid},
+        socket_path=path,
+        timeout=5.0,
+    )
+    res["daemon_running"] = True
+    return res
 
 
 def stop_daemon(socket_path: str | None = None) -> dict[str, Any]:
@@ -189,18 +250,48 @@ def start_daemon(
     socket_path: str | None = None,
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
     foreground: bool = False,
+    stream: bool = False,
+    stream_max_size: int = 540,
+    stream_fps: int = 15,
+    udid: str | None = None,
+    mjpeg_url: str | None = None,
 ) -> dict[str, Any]:
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("`iap daemon` requires Unix domain sockets (macOS/Linux).")
 
     path = socket_path or default_socket_path()
     if is_daemon_running(path):
+        stream_res: dict[str, Any] | None = None
+        if stream:
+            try:
+                stream_res = daemon_stream_start(
+                    udid=udid,
+                    mjpeg_url=mjpeg_url,
+                    max_size=stream_max_size,
+                    fps=stream_fps,
+                    socket_path=path,
+                )
+            except Exception as exc:
+                stream_res = {"ok": False, "error": str(exc)}
         st = daemon_status(path)
         st["already_running"] = True
+        if stream_res is not None:
+            st["stream"] = stream_res
+            if not stream_res.get("ok"):
+                st["ok"] = False
+                st["error"] = stream_res.get("error") or "Failed to start background stream."
         return st
 
     if foreground:
-        serve_daemon(socket_path=path, idle_timeout=idle_timeout)
+        serve_daemon(
+            socket_path=path,
+            idle_timeout=idle_timeout,
+            stream=stream,
+            stream_udid=udid,
+            stream_mjpeg_url=mjpeg_url,
+            stream_max_size=stream_max_size,
+            stream_fps=stream_fps,
+        )
         return {"ok": True, "running": False, "socket": path}
 
     if os.path.exists(path):
@@ -218,6 +309,13 @@ def start_daemon(
         "--idle-timeout",
         str(idle_timeout),
     ]
+    if stream:
+        cmd.extend(["--stream", "--stream-max-size", str(stream_max_size), "--stream-fps", str(stream_fps)])
+        if udid:
+            cmd.extend(["--udid", udid])
+        if mjpeg_url:
+            cmd.extend(["--mjpeg-url", mjpeg_url])
+
     subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -323,7 +421,15 @@ def _execute_cli_argv(
     }
 
 
-def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDLE_TIMEOUT) -> None:
+def serve_daemon(
+    socket_path: str | None = None,
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+    stream: bool = False,
+    stream_udid: str | None = None,
+    stream_mjpeg_url: str | None = None,
+    stream_max_size: int = 540,
+    stream_fps: int = 15,
+) -> None:
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("Unix domain sockets are not supported on this platform.")
 
@@ -334,7 +440,22 @@ def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDL
         os.unlink(path)
 
     # Pre-import modules once so client invocations pay ~0ms import cost
-    from . import actions, backends, cli, device  # noqa: F401
+    from . import actions, backends, cli, device, stream as stream_mod  # noqa: F401
+
+    stream_mgr = stream_mod.get_stream_manager()
+    record_mgr = stream_mod.get_record_manager()
+
+    if stream:
+        try:
+            dev = device.resolve_device(stream_udid)
+            stream_mgr.start_stream(
+                dev,
+                mjpeg_url=stream_mjpeg_url,
+                max_size=stream_max_size,
+                fps=stream_fps,
+            )
+        except Exception:
+            pass
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(path)
@@ -389,6 +510,8 @@ def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDL
                         "idle_timeout_sec": idle_timeout,
                         "requests_served": requests_served,
                         "cached_backends": backends.cached_backend_keys(),
+                        "streams": stream_mgr.status(),
+                        "recordings": record_mgr.status(),
                     }
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 elif action == "invalidate":
@@ -400,6 +523,33 @@ def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDL
                         "cached_backends": len(backends.cached_backend_keys()),
                     }
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                elif action == "stream_start":
+                    try:
+                        dev = device.resolve_device(req.get("udid"))
+                        resp = stream_mgr.start_stream(
+                            dev,
+                            mjpeg_url=req.get("mjpeg_url"),
+                            max_size=int(req.get("max_size") or 540),
+                            fps=int(req.get("fps") or 15),
+                        )
+                    except Exception as exc:
+                        resp = {"ok": False, "error": str(exc)}
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                elif action == "stream_stop":
+                    req_udid = req.get("udid")
+                    if req_udid:
+                        resp = stream_mgr.stop_stream(str(req_udid))
+                    else:
+                        stream_mgr.stop_all()
+                        resp = {"ok": True, "stopped": True, "udid": "all"}
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                elif action == "stream_status":
+                    req_udid = req.get("udid")
+                    if req_udid:
+                        resp = stream_mgr.status(str(req_udid))
+                    else:
+                        resp = {"ok": True, "streams": stream_mgr.status()}
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 elif action == "shutdown":
                     resp = {"ok": True, "pid": os.getpid()}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -420,6 +570,14 @@ def serve_daemon(socket_path: str | None = None, idle_timeout: int = DEFAULT_IDL
         _IN_DAEMON_SERVER = prev_in_daemon
         _DAEMON_SERVER_THREAD_ID = prev_thread_id
         try:
+            record_mgr.stop_all()
+        except Exception:
+            pass
+        try:
+            stream_mgr.stop_all()
+        except Exception:
+            pass
+        try:
             backends.close_all_backends()
         except Exception:
             pass
@@ -438,8 +596,21 @@ def _cli_entry() -> None:
     parser = argparse.ArgumentParser(description="ios-autopilot Unix socket daemon")
     parser.add_argument("--socket", default=default_socket_path())
     parser.add_argument("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT)
+    parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--stream-max-size", type=int, default=540)
+    parser.add_argument("--stream-fps", type=int, default=15)
+    parser.add_argument("--udid", default=None)
+    parser.add_argument("--mjpeg-url", default=None)
     args = parser.parse_args()
-    serve_daemon(socket_path=args.socket, idle_timeout=args.idle_timeout)
+    serve_daemon(
+        socket_path=args.socket,
+        idle_timeout=args.idle_timeout,
+        stream=args.stream,
+        stream_udid=args.udid,
+        stream_mjpeg_url=args.mjpeg_url,
+        stream_max_size=args.stream_max_size,
+        stream_fps=args.stream_fps,
+    )
 
 
 if __name__ == "__main__":
