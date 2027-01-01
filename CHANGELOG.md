@@ -2,6 +2,12 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.7.1] - 2027-01-02
+
+### Fixed
+- **Stabilized `stream_tee` unit tests on slower CI runners (`tests/test_v07_stream_and_record.py`)**: Waits for the bounded `maxsize=2` drop-oldest tee sink to drain between synthetic frames instead of relying on fixed sleeps.
+- **Automated PyPI publishing on tag pushes (`.github/workflows/publish.yml`)**: Triggers `Publish to PyPI` on `v*` tag pushes in addition to published GitHub Releases, with concurrency serialization and `skip-existing: true`.
+
 ## [0.7.0] - 2026-12-31
 
 ### Added

@@ -736,12 +736,12 @@ def test_iap_snap_max_width_zero_and_daemon_stream_error_and_parity(
     )
     assert steps == [["click", "--xy", "1,2", "--guard-pkg", "com.a", "--lock-timeout", "3.0"]]
 
-    # Plugin manifests bumped to 0.7.0
+    # Plugin manifests bumped to 0.7.1
     root = Path(__file__).resolve().parent.parent
     p_json = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     m_json = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-    assert p_json["version"] == "0.7.0"
-    assert m_json["version"] == "0.7.0"
-    assert m_json["plugins"][0]["version"] == "0.7.0"
+    assert p_json["version"] == "0.7.1"
+    assert m_json["version"] == "0.7.1"
+    assert m_json["plugins"][0]["version"] == "0.7.1"
 
 

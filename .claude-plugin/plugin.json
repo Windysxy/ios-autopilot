@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "ios-autopilot",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Fast, semantic-first iOS Simulator & Real Device automation and debugging skills (ios-autopilot CLI + ios-ai-friendly engineering playbook).",
   "author": {
     "name": "Windysxy"
