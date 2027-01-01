@@ -247,12 +247,15 @@ def test_record_manager_stream_tee_live_analyzer(monkeypatch: pytest.MonkeyPatch
 
     written_chunks: list[bytes] = []
 
+    written_event = threading.Event()
+
     class _FakeStdin:
         def __init__(self) -> None:
             self.closed = False
 
         def write(self, data: bytes) -> int:
             written_chunks.append(data)
+            written_event.set()
             return len(data)
 
         def flush(self) -> None:
@@ -296,11 +299,14 @@ def test_record_manager_stream_tee_live_analyzer(monkeypatch: pytest.MonkeyPatch
     assert start_res["mode"] == "stream_tee"
     assert "image2pipe" in spawned_cmds[0]
 
-    # Push normal -> pure black -> normal (triggers black frame & flash in live TemporalAnalyzer!)
-    slot.put(_make_jpeg((120, 120, 120)))
-    slot.put(_make_jpeg((0, 0, 0)))
-    slot.put(_make_jpeg((120, 120, 120)))
-    time.sleep(0.1)
+    # Push normal -> pure black -> normal (wait for sink drain between frames so
+    # the bounded maxsize=2 drop-oldest queue never drops frame 1 on slow CI CPUs)
+    for idx, color in enumerate(((120, 120, 120), (0, 0, 0), (120, 120, 120)), start=1):
+        slot.put(_make_jpeg(color))
+        deadline = time.perf_counter() + 2.0
+        while len(written_chunks) < idx and time.perf_counter() < deadline:
+            written_event.wait(timeout=0.05)
+            written_event.clear()
 
     st = mgr.status(dev.udid)
     assert st["recording"] is True
@@ -509,7 +515,9 @@ def test_record_tee_uses_devnull_stderr_even_downscale_and_seeds_before_attach(
     sess = mgr._tee_sessions[dev.udid]
     sess.on_frame(seed_frame)
     slot.put(next_jpg)
-    time.sleep(0.05)
+    deadline = time.perf_counter() + 2.0
+    while len(events) < 3 and time.perf_counter() < deadline:
+        time.sleep(0.01)
     mgr.stop_recording(dev.udid, analyze=False)
     assert events == ["write_seed", "attach_sink", "write_next"]
 
