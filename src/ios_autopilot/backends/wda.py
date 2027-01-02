@@ -43,6 +43,7 @@ from ..device import (
 from ..models import DeviceInfo, TreeSnapshot
 from ..ui_tree import parse_wda_xml
 from .base import BackendError, IOSBackend
+from .coredevice import get_hid_pool, transform_logical_to_digitizer
 
 
 _SESSION_PATH_RE = re.compile(r"^/session/([^/]+)(/.*)?$")
@@ -81,9 +82,19 @@ class WDABackend(IOSBackend):
     name = "wda"
     tier = "L2"
 
-    def __init__(self, device: DeviceInfo, base_url: str = "http://127.0.0.1:8100", timeout: float = 20.0) -> None:
+    def __init__(self, device: DeviceInfo, base_url: str | None = "http://127.0.0.1:8100", timeout: float = 20.0) -> None:
         super().__init__(device)
-        self.base_url = base_url.rstrip("/")
+        resolved_url = (base_url or "http://127.0.0.1:8100").rstrip("/")
+        if resolved_url == "http://127.0.0.1:8100" and not os.environ.get("IAP_WDA_URL", "").strip():
+            try:
+                from ..wda_manager import get_wda_url_for_udid
+
+                auto_url = get_wda_url_for_udid(device.udid)
+                if auto_url:
+                    resolved_url = auto_url.rstrip("/")
+            except Exception:
+                pass
+        self.base_url = resolved_url
         parsed = urllib.parse.urlparse(self.base_url)
         self._host = parsed.hostname or "127.0.0.1"
         self._port = parsed.port or (443 if parsed.scheme == "https" else 8100)
@@ -93,7 +104,10 @@ class WDABackend(IOSBackend):
         self._tuned = False
         self._active_app_mode: str = "auto"
         self._screen_size: tuple[int, int] | None = None
+        self._orientation: str | None = None
+        self._orientation_aspect_landscape: bool | None = None
         self._in_session_recovery: bool = False
+        self._suppress_session_recovery: bool = False
         self._wedged_until: float = 0.0
         self.last_screenshot_via: str = "wda"
         self.last_screenshot_reason: str | None = None
@@ -115,6 +129,8 @@ class WDABackend(IOSBackend):
         self._session_id = None
         self._tuned = False
         self._active_app_mode = "auto"
+        self._orientation = None
+        self._orientation_aspect_landscape = None
         self._wedged_until = 0.0
         self._reset_conn()
 
@@ -184,7 +200,7 @@ class WDABackend(IOSBackend):
                             or (status == 404 and not is_non_session_404)
                         )
                     )
-                    if is_stale_session and not session_recovered and not self._in_session_recovery:
+                    if is_stale_session and not session_recovered and not self._in_session_recovery and not self._suppress_session_recovery:
                         session_recovered = True
                         suffix = session_match.group(2) or ""
                         self._in_session_recovery = True
@@ -207,7 +223,7 @@ class WDABackend(IOSBackend):
             except (http.client.HTTPException, OSError) as exc:
                 last_exc = exc
                 self._reset_conn()
-                if session_match and not session_recovered and not self._in_session_recovery:
+                if session_match and not session_recovered and not self._in_session_recovery and not self._suppress_session_recovery:
                     session_recovered = True
                     suffix = session_match.group(2) or ""
                     self._in_session_recovery = True
@@ -269,6 +285,8 @@ class WDABackend(IOSBackend):
                         "animationCoolOffTimeout": 0,
                         "snapshotMaxDepth": 50,
                         "defaultActiveApplication": "auto",
+                        "maxTypingFrequency": 600,
+                        "accessibilityDeadline": 1.5,
                     }
                 },
                 retries=1,
@@ -277,6 +295,44 @@ class WDABackend(IOSBackend):
             self._tuned = True
         except Exception:
             self._tuned = True
+
+    def get_orientation(self, force: bool = False) -> str:
+        """Return cached device orientation, lazily querying WDA only on aspect flip or `force=True`."""
+        cur_landscape: bool | None = None
+        if self._screen_size is not None:
+            cur_landscape = self._screen_size[0] > self._screen_size[1]
+
+        aspect_flipped = (
+            self._orientation_aspect_landscape is not None
+            and cur_landscape is not None
+            and cur_landscape != self._orientation_aspect_landscape
+        )
+        need_query = (
+            force
+            or aspect_flipped
+            or (cur_landscape is True and self._orientation is None)
+        )
+        if not need_query:
+            if self._orientation is not None:
+                return self._orientation
+            self._orientation = "PORTRAIT"
+            self._orientation_aspect_landscape = bool(cur_landscape) if cur_landscape is not None else False
+            return self._orientation
+
+        try:
+            sid = self._ensure_session()
+            res = self._request("GET", f"/session/{sid}/orientation", timeout=3.0, retries=1)
+            val = str(res.get("value") or "").strip().upper()
+            if val:
+                self._orientation = val
+            else:
+                self._orientation = "UNKNOWN" if cur_landscape else "PORTRAIT"
+        except Exception:
+            self._orientation = "UNKNOWN" if cur_landscape else "PORTRAIT"
+
+        if cur_landscape is not None:
+            self._orientation_aspect_landscape = cur_landscape
+        return self._orientation
 
     def _use_proactive_fast_touch(self) -> bool:
         """Default to proactive SpringBoard mode for physical tap/swipe (opt-out via IAP_WDA_FAST_INPUT=0)."""
@@ -395,9 +451,32 @@ class WDABackend(IOSBackend):
         return snap
 
     def tap(self, x: int, y: int) -> dict[str, Any]:
+        t0 = time.perf_counter()
+
+        # Mode B hybrid fast touch: persistent IndigoHID via tunneld (zero SpringBoard ping-pong)
+        if self.device.kind == "physical":
+            pool = get_hid_pool()
+            if pool.can_use_fast_hid(self.device.udid, has_wda=True):
+                win_w, win_h = self.get_screen_size()
+                orientation = self.get_orientation()
+                uv = transform_logical_to_digitizer(x, y, win_w, win_h, orientation)
+                if uv is not None:
+                    try:
+                        pool.tap(self.device.udid, uv[0], uv[1])
+                        return {
+                            "ok": True,
+                            "x": x,
+                            "y": y,
+                            "normalized": [round(uv[0], 4), round(uv[1], 4)],
+                            "backend": self.name,
+                            "touch_channel": "indigohid",
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        }
+                    except Exception:
+                        pass
+
         self._ensure_session()
         input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
-        t0 = time.perf_counter()
 
         def _do() -> Any:
             sid = self._ensure_session()
@@ -413,7 +492,7 @@ class WDABackend(IOSBackend):
                             "actions": [
                                 {"type": "pointerMove", "duration": 0, "x": x, "y": y},
                                 {"type": "pointerDown", "button": 0},
-                                {"type": "pause", "duration": 60},
+                                {"type": "pause", "duration": 15},
                                 {"type": "pointerUp", "button": 0},
                             ],
                         }
@@ -438,6 +517,57 @@ class WDABackend(IOSBackend):
         if bypassed:
             res["quiescence_bypass"] = True
         return res
+
+    def _read_active_element_value(self, sid: str, timeout: float) -> tuple[str | None, str | None]:
+        """Best-effort read of the focused element ID and value attribute without invalidating the WDA session."""
+        prev_suppress = self._suppress_session_recovery
+        self._suppress_session_recovery = True
+        try:
+            active = self._request(
+                "GET",
+                f"/session/{sid}/element/active",
+                timeout=min(3.0, timeout),
+                retries=1,
+            )
+            val = active.get("value") or {}
+            eid = (
+                val.get("ELEMENT")
+                or val.get("element-6066-11e4-a52e-4f735466cecf")
+                if isinstance(val, dict)
+                else None
+            )
+            if not eid:
+                return None, None
+            attr = self._request(
+                "GET",
+                f"/session/{sid}/element/{eid}/attribute/value",
+                timeout=min(3.0, timeout),
+                retries=1,
+            )
+            raw_val = attr.get("value")
+            return str(eid), ("" if raw_val is None else str(raw_val))
+        except Exception:
+            return None, None
+        finally:
+            self._suppress_session_recovery = prev_suppress
+
+    @staticmethod
+    def _verify_typed_value(text: str, before_val: str | None, after_val: str | None) -> bool:
+        probe = text.strip()
+        if not probe:
+            return True
+        if after_val is None:
+            return False
+        if probe in after_val or text in after_val:
+            return True
+        if before_val is not None:
+            if after_val != before_val and (len(after_val) != len(before_val) or bool(after_val)):
+                return True
+        else:
+            bullet_chars = {"•", "●", "*", "◦", "∙"}
+            if after_val and all(ch in bullet_chars for ch in after_val) and len(after_val) >= len(text):
+                return True
+        return False
 
     def _try_native_clear(self, sid: str, timeout: float) -> bool:
         """Clear the focused field natively via `/element/active` + `/clear` (~600-900ms faster than 40 backspaces)."""
@@ -478,9 +608,11 @@ class WDABackend(IOSBackend):
             self._set_active_app_mode("auto")
         t0 = time.perf_counter()
         clear_method: str | None = None
+        before_val: str | None = None
+        after_val: str | None = None
 
         def _do() -> Any:
-            nonlocal clear_method
+            nonlocal clear_method, before_val, after_val
             sid = self._ensure_session()
             if clear:
                 if self._try_native_clear(sid, input_timeout):
@@ -497,6 +629,8 @@ class WDABackend(IOSBackend):
                     )
             if text:
                 sid = self._ensure_session()
+                if verify:
+                    _, before_val = self._read_active_element_value(sid, input_timeout)
                 self._request(
                     "POST",
                     f"/session/{sid}/wda/keys",
@@ -504,6 +638,9 @@ class WDABackend(IOSBackend):
                     timeout=input_timeout,
                     retries=1,
                 )
+                if verify:
+                    sid = self._ensure_session()
+                    _, after_val = self._read_active_element_value(sid, input_timeout)
 
         _, bypassed = self._run_with_quiescence_fallback("type", _do, proactive_springboard=force_fast)
         res: dict[str, Any] = {
@@ -513,6 +650,8 @@ class WDABackend(IOSBackend):
             "backend": self.name,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+        if verify and text:
+            res["verified"] = self._verify_typed_value(text, before_val, after_val)
         if clear_method:
             res["clear_method"] = clear_method
         if bypassed:
@@ -520,9 +659,33 @@ class WDABackend(IOSBackend):
         return res
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_s: float = 0.35) -> dict[str, Any]:
+        t0 = time.perf_counter()
+
+        # Mode B hybrid fast drag via persistent IndigoHID
+        if self.device.kind == "physical":
+            pool = get_hid_pool()
+            if pool.can_use_fast_hid(self.device.udid, has_wda=True):
+                win_w, win_h = self.get_screen_size()
+                orientation = self.get_orientation()
+                uv1 = transform_logical_to_digitizer(x1, y1, win_w, win_h, orientation)
+                uv2 = transform_logical_to_digitizer(x2, y2, win_w, win_h, orientation)
+                if uv1 is not None and uv2 is not None:
+                    try:
+                        pool.drag(self.device.udid, uv1[0], uv1[1], uv2[0], uv2[1], duration_s=duration_s)
+                        return {
+                            "ok": True,
+                            "from": [x1, y1],
+                            "to": [x2, y2],
+                            "duration_s": duration_s,
+                            "backend": self.name,
+                            "touch_channel": "indigohid",
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        }
+                    except Exception:
+                        pass
+
         self._ensure_session()
         input_timeout = _env_float("IAP_WDA_INPUT_TIMEOUT", 8.0)
-        t0 = time.perf_counter()
         dur_ms = max(50, int(round(duration_s * 1000)))
 
         def _do() -> Any:

@@ -31,10 +31,7 @@ Expose 4 minimal JSON endpoints on `127.0.0.1:18282`:
 - `POST /debug/reset` — resets navigation stack / ephemeral state between test runs.
 
 On **iOS Simulator**, the app shares the Mac's `127.0.0.1` directly — `iap bridge state` works immediately with zero port forwarding!
-On a **physical iPhone**, forward port `18282` over USB without touching RSD:
-```bash
-pymobiledevice3 usbmux forward 18282 18282
-```
+On a **physical iPhone**, `iap bridge` **automatically creates and reuses USB port forwarding (`usbmux`)** — you do **not** need to run `pymobiledevice3 usbmux forward 18282 18282` manually when using `iap bridge`. If local port `18282` is already occupied (for example, by a Simulator app running on the same Mac), `iap bridge` automatically allocates a free local port in `18283..18299` for the physical device forward. (Manual `pymobiledevice3 usbmux forward 18282 18282` is only needed if you want to hit `http://127.0.0.1:18282` directly with `curl` outside `iap`.)
 
 ### Pillar B: Stable `accessibilityIdentifier` Naming
 Every key interactive control and state label should carry a stable, semantic identifier that never breaks across locales:
@@ -62,10 +59,15 @@ Reference it in 5 lines inside `AGENTS.md` so any AI coding agent discovers the 
        CODE_SIGNING_REQUIRED=NO \
        DEVELOPMENT_TEAM=""
      ```
-2. **Pre-grant Simulator permissions** to skip system alert popups:
+2. **Pre-grant Simulator permissions BEFORE launching the app** to skip system alert popups:
+   - **Pre-launch execution order rule**: `xcrun simctl privacy` may terminate a running app process, so ALWAYS run `iap sim privacy grant ...` **before** `iap open` launches the target app.
+   - **Verified supported services (10 only)**: `location`, `location-always`, `photos`, `photos-add`, `microphone`, `contacts`, `calendar`, `reminders`, `motion`, `siri`.
+   - **Unsupported services**: Do **not** rely on `simctl privacy grant camera` or `grant notifications` — both are verified in Xcode 27.2 to fail with `Failed to create TCC authorization record`.
    ```bash
+   # Run BEFORE `iap open com.example.yourapp`
    iap sim privacy grant photos com.example.yourapp
    iap sim privacy grant location com.example.yourapp
+   iap open com.example.yourapp
    ```
 3. **Xcode 26.3+ / 27 `mcpbridge`**:
    - If `xcrun --find mcpbridge` succeeds (`iap doctor` checks this automatically), connect your AI IDE to `xcrun mcpbridge` for incremental builds, exact compiler diagnostics, XCTest runs, and SwiftUI preview checks while `iap` handles runtime interaction and state verification.
@@ -76,4 +78,4 @@ Follow this checklist whenever creating a new View / ViewController:
 1. Add `.accessibilityIdentifier(...)` to primary buttons, text fields, toggles, and assertion labels.
 2. Register the new screen in `AIDebugBridge` `/debug/route` and expose its essential summary fields in `/debug/state` (inside `#if DEBUG`).
 3. Update `.ai/debug-map.json` with the new route and identifiers.
-4. Verify in Simulator with `iap daemon start`, `iap bridge route ...`, and `iap tree -i`.
+4. Verify in Simulator with `iap daemon start`, `iap bridge route ...`, `iap tree -i`, and `iap verify --bundle-id <your_bundle_id>`.

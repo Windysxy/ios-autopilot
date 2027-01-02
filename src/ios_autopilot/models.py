@@ -99,9 +99,12 @@ class TreeSnapshot:
     visible_static_text_count: int = 0
     warnings: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
+    state_id: str | None = None
+    fg_bundle_id: str | None = None
+    stream_frame_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "udid": self.udid,
             "backend": self.backend,
             "screen": {"width": self.screen_width, "height": self.screen_height},
@@ -115,6 +118,39 @@ class TreeSnapshot:
             "warnings": list(self.warnings),
             "elapsed_ms": round(self.elapsed_ms, 1),
             "elements": [el.to_dict() for el in self.elements],
+        }
+        if self.state_id is not None:
+            data["state_id"] = self.state_id
+        if self.fg_bundle_id is not None:
+            data["fg_bundle_id"] = self.fg_bundle_id
+        if self.stream_frame_id is not None:
+            data["stream_frame_id"] = self.stream_frame_id
+        return data
+
+
+@dataclass
+class EvidenceReceipt:
+    """Structured verification receipt combining UI, process, and visual health checks."""
+
+    ok: bool
+    bundle_id: str
+    ui_verified: dict[str, Any]
+    process_health: dict[str, Any]
+    visual_health: dict[str, Any]
+    verdict: str
+    reasons: list[str] = field(default_factory=list)
+    elapsed_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "bundle_id": self.bundle_id,
+            "ui_verified": dict(self.ui_verified),
+            "process_health": dict(self.process_health),
+            "visual_health": dict(self.visual_health),
+            "verdict": self.verdict,
+            "reasons": list(self.reasons),
+            "elapsed_ms": round(self.elapsed_ms, 1),
         }
 
 

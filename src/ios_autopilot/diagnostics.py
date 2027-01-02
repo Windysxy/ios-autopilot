@@ -7,6 +7,11 @@ import os
 import platform
 from typing import Any
 
+from .backends.coredevice import (
+    has_inprocess_pymobiledevice3,
+    is_tunneld_running as coredevice_is_tunneld_running,
+)
+from .backends.simulator import _axe_clipboard_mode, _axe_env
 from .backends.wda import WDABackend
 from .bridge import BridgeClient
 from .device import (
@@ -17,6 +22,7 @@ from .device import (
     run_cmd,
 )
 from .models import DeviceInfo, DoctorCheck
+from .wda_manager import list_wda_port_mappings
 
 
 def _check_macos_xcode() -> list[DoctorCheck]:
@@ -71,6 +77,24 @@ def _check_macos_xcode() -> list[DoctorCheck]:
     return checks
 
 
+def _probe_axe_capabilities(axe_bin: str | None) -> dict[str, Any]:
+    """Inspect AXe CLI capabilities (`clipboard_mode`, `stream_video`)."""
+    if not axe_bin:
+        return {"clipboard_mode": "none", "stream_video": False}
+    clipboard_mode = _axe_clipboard_mode(axe_bin)
+    stream_video = False
+    try:
+        proc = run_cmd([axe_bin, "stream-video", "--help"], timeout=5.0, env=_axe_env())
+        out = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+        stream_video = proc.returncode == 0 and ("stream-video" in out or "usage:" in out)
+    except Exception:
+        stream_video = False
+    return {
+        "clipboard_mode": clipboard_mode,
+        "stream_video": stream_video,
+    }
+
+
 def _check_axe() -> DoctorCheck:
     axe = find_executable("axe")
     if not axe:
@@ -80,13 +104,19 @@ def _check_axe() -> DoctorCheck:
             detail="AXe CLI not installed (Simulator will fall back to S3 simctl-only screenshots).",
             hint="Install AXe for fast Simulator accessibility trees & gestures: brew install cameroncooke/axe/axe",
         )
-    proc = run_cmd([axe, "--version"], timeout=5.0)
+    proc = run_cmd([axe, "--version"], timeout=5.0, env=_axe_env())
     ver = (proc.stdout or proc.stderr or "installed").strip().splitlines()[0]
-    return DoctorCheck(name="axe", status="ok", detail=f"{ver} ({axe})")
+    caps = _probe_axe_capabilities(axe)
+    return DoctorCheck(
+        name="axe",
+        status="ok",
+        detail=f"{ver} ({axe}; clipboard={caps['clipboard_mode']}, stream_video={caps['stream_video']})",
+    )
 
 
 def _check_pymobiledevice3() -> DoctorCheck:
     cmd = pymobiledevice3_cmd()
+    inproc = has_inprocess_pymobiledevice3()
     if not cmd:
         return DoctorCheck(
             name="pymobiledevice3",
@@ -94,7 +124,14 @@ def _check_pymobiledevice3() -> DoctorCheck:
             detail="Not installed (needed for USB port forwarding and physical CoreDevice L3 fallback).",
             hint="Install with `pip install 'ios-autopilot[device]'` or `uv tool install pymobiledevice3`.",
         )
-    return DoctorCheck(name="pymobiledevice3", status="ok", detail=" ".join(cmd))
+    if not inproc:
+        return DoctorCheck(
+            name="pymobiledevice3",
+            status="ok",
+            detail=f"{' '.join(cmd)} (CLI only; in-process package absent)",
+            hint="Install 'ios-autopilot[device]' in the same Python environment to enable ~60ms persistent IndigoHID touch",
+        )
+    return DoctorCheck(name="pymobiledevice3", status="ok", detail=f"{' '.join(cmd)} (in-process enabled)")
 
 
 def _check_devtools_security() -> DoctorCheck:
@@ -239,14 +276,37 @@ def run_doctor(
 
     checks: list[DoctorCheck] = []
     checks.extend(_check_macos_xcode())
+    axe_bin = find_executable("axe")
+    axe_capabilities = _probe_axe_capabilities(axe_bin)
     axe_check = _check_axe()
     pmd3_check = _check_pymobiledevice3()
+    pmd3_inprocess = has_inprocess_pymobiledevice3()
     sim_check, sims = _check_simulators()
     phys_check, phys = _check_physical()
     wda_check = _check_wda(url)
     bridge_check = _check_bridge(bridge_port)
+    wda_port_mappings = list_wda_port_mappings()
 
-    checks.extend([axe_check, pmd3_check, sim_check, phys_check])
+    checks.extend([axe_check, pmd3_check])
+    if pmd3_inprocess:
+        checks.append(
+            DoctorCheck(
+                name="pymobiledevice3_inprocess",
+                status="ok",
+                detail="In-process pymobiledevice3 is available (~60ms persistent IndigoHID touch supported).",
+            )
+        )
+    elif pmd3_check.status == "ok":
+        checks.append(
+            DoctorCheck(
+                name="pymobiledevice3_inprocess",
+                status="info",
+                detail="pymobiledevice3 CLI found externally, but Python package is not importable in this environment.",
+                hint="Install 'ios-autopilot[device]' in the same Python environment to enable ~60ms persistent IndigoHID touch",
+            )
+        )
+
+    checks.extend([sim_check, phys_check])
 
     tunneld_check: DoctorCheck | None = None
     if phys:
@@ -256,7 +316,25 @@ def run_doctor(
             tunneld_check = _check_tunneld()
             checks.append(tunneld_check)
 
+    tunneld_running = (
+        tunneld_check.status == "ok"
+        if tunneld_check is not None
+        else coredevice_is_tunneld_running()
+    )
+
     checks.extend([wda_check, bridge_check])
+    if wda_port_mappings:
+        summary = ", ".join(
+            f"{m['udid']}->:{m['port']}" + (f"/mjpeg:{m['mjpeg_port']}" if m.get("mjpeg_port") else "")
+            for m in wda_port_mappings
+        )
+        checks.append(
+            DoctorCheck(
+                name="wda_port_mappings",
+                status="info",
+                detail=f"{len(wda_port_mappings)} saved mapping(s): {summary}",
+            )
+        )
 
     # Determine ready tiers for both tracks
     if sims:
@@ -290,5 +368,9 @@ def run_doctor(
             "simulator": sim_tier,
             "physical": phys_tier,
         },
+        "tunneld_running": tunneld_running,
+        "pymobiledevice3_inprocess": pmd3_inprocess,
+        "wda_port_mappings": wda_port_mappings,
+        "axe_capabilities": axe_capabilities,
         "checks": [c.to_dict() for c in checks],
     }

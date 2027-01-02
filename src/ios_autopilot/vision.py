@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import io
 import json
 import os
+import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,12 @@ SNAP_PRESETS: dict[str, tuple[int, int]] = {
     "fast": (720, 70),
     "agent": (540, 60),
 }
+
+_REF_META_LOCK = threading.Lock()
+_REF_META_CACHE: dict[Any, dict[str, Any]] = {}
+_REF_META_PATH_KEYS: collections.deque[str] = collections.deque()
+_REF_META_FRAME_KEYS: collections.deque[str] = collections.deque()
+_REF_META_MAX_ENTRIES = 128
 
 
 def _parse_int_env(name: str) -> int | None:
@@ -99,10 +108,38 @@ def _ref_meta_dir() -> Path:
     return d
 
 
+def _norm_session(session: str | None) -> str:
+    raw = (session or "").strip()
+    if not raw:
+        return ""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+
+
+def _norm_image_path(image_path: str) -> str:
+    return os.path.realpath(os.path.abspath(image_path))
+
+
 def _ref_meta_path(image_path: str) -> Path:
-    resolved = os.path.realpath(os.path.abspath(image_path))
+    resolved = _norm_image_path(image_path)
     digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
     return _ref_meta_dir() / f"{digest}.json"
+
+
+def _latest_ref_meta_path(udid: str, session: str | None = None) -> Path:
+    safe_u = re.sub(r"[^A-Za-z0-9._-]", "_", udid or "default")
+    sess = _norm_session(session)
+    if sess:
+        return _ref_meta_dir() / f"latest-{safe_u}--{sess}.json"
+    return _ref_meta_dir() / f"latest-{safe_u}.json"
+
+
+def _cache_bounded_key(key: str, queue_ref: collections.deque[str], payload: dict[str, Any]) -> None:
+    if key not in _REF_META_CACHE:
+        queue_ref.append(key)
+    _REF_META_CACHE[key] = payload
+    while len(queue_ref) > _REF_META_MAX_ENTRIES:
+        old = queue_ref.popleft()
+        _REF_META_CACHE.pop(old, None)
 
 
 def save_ref_meta(
@@ -112,36 +149,146 @@ def save_ref_meta(
     fg_app: str | None = None,
     frame_id: str | None = None,
     udid: str | None = None,
-) -> None:
-    """Persist lightweight metadata for a saved screenshot so `--guard-ref <path>` can map logical coords."""
-    try:
-        payload: dict[str, Any] = {
-            "path": os.path.abspath(image_path),
-            "saved_at": time.time(),
-        }
-        if screen_size and screen_size[0] > 0 and screen_size[1] > 0:
-            payload["screen_size"] = [int(screen_size[0]), int(screen_size[1])]
-        if fg_app:
-            payload["fg_app"] = str(fg_app)
+    output_size: tuple[int, int] | None = None,
+    native_pixel_size: tuple[int, int] | None = None,
+    session: str | None = None,
+) -> dict[str, Any]:
+    """Persist lightweight metadata for a saved screenshot and update `_REF_META_CACHE`."""
+    norm_sess = _norm_session(session)
+    payload: dict[str, Any] = {
+        "path": os.path.abspath(image_path),
+        "saved_at": time.time(),
+    }
+    if screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+        payload["screen_size"] = [int(screen_size[0]), int(screen_size[1])]
+    if output_size and output_size[0] > 0 and output_size[1] > 0:
+        payload["output_size"] = [int(output_size[0]), int(output_size[1])]
+    eff_native_size = native_pixel_size
+    if (
+        (eff_native_size is None or eff_native_size[0] <= 0 or eff_native_size[1] <= 0)
+        and udid
+    ):
+        prev = load_latest_ref_meta(str(udid), norm_sess)
+        prev_native = prev.get("native_pixel_size") if isinstance(prev, dict) else None
+        if isinstance(prev_native, (list, tuple)) and len(prev_native) == 2:
+            try:
+                pn_w, pn_h = int(prev_native[0]), int(prev_native[1])
+            except (TypeError, ValueError):
+                pn_w, pn_h = 0, 0
+            if pn_w > 0 and pn_h > 0:
+                ref_size = (
+                    screen_size
+                    if (screen_size and screen_size[0] > 0 and screen_size[1] > 0)
+                    else (
+                        output_size
+                        if (output_size and output_size[0] > 0 and output_size[1] > 0)
+                        else None
+                    )
+                )
+                aspect_ok = True
+                if ref_size is not None:
+                    rw, rh = int(ref_size[0]), int(ref_size[1])
+                    if pn_w != pn_h and rw != rh:
+                        aspect_ok = (pn_w > pn_h) == (rw > rh)
+                if aspect_ok:
+                    eff_native_size = (pn_w, pn_h)
+
+    if eff_native_size and eff_native_size[0] > 0 and eff_native_size[1] > 0:
+        payload["native_pixel_size"] = [int(eff_native_size[0]), int(eff_native_size[1])]
+    if fg_app:
+        payload["fg_app"] = str(fg_app)
+    if frame_id:
+        payload["frame_id"] = str(frame_id)
+    if udid:
+        payload["udid"] = str(udid)
+    if norm_sess:
+        payload["session"] = norm_sess
+
+    norm_path = _norm_image_path(image_path)
+    with _REF_META_LOCK:
+        _cache_bounded_key(norm_path, _REF_META_PATH_KEYS, payload)
         if frame_id:
-            payload["frame_id"] = str(frame_id)
+            _cache_bounded_key(str(frame_id), _REF_META_FRAME_KEYS, payload)
         if udid:
-            payload["udid"] = str(udid)
-        _ref_meta_path(image_path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            _REF_META_CACHE[(str(udid), norm_sess)] = payload
+
+    try:
+        serialized = json.dumps(payload, ensure_ascii=False)
+        _ref_meta_path(image_path).write_text(serialized, encoding="utf-8")
+        if udid:
+            _latest_ref_meta_path(str(udid), norm_sess).write_text(serialized, encoding="utf-8")
     except OSError:
         pass
+    return dict(payload)
 
 
 def load_ref_meta(image_path: str) -> dict[str, Any] | None:
     """Load persisted reference screenshot metadata if present."""
+    if not image_path:
+        return None
+    norm_path = _norm_image_path(image_path)
+    with _REF_META_LOCK:
+        cached = _REF_META_CACHE.get(norm_path)
+        if cached is not None:
+            return dict(cached)
     path = _ref_meta_path(image_path)
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        if isinstance(data, dict):
+            with _REF_META_LOCK:
+                _cache_bounded_key(norm_path, _REF_META_PATH_KEYS, data)
+            return dict(data)
+        return None
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def load_latest_ref_meta(udid: str, session: str | None = None) -> dict[str, Any] | None:
+    """Load the latest saved reference metadata for `(udid, session or '')`."""
+    if not udid:
+        return None
+    norm_sess = _norm_session(session)
+    scope_key = (str(udid), norm_sess)
+    with _REF_META_LOCK:
+        cached = _REF_META_CACHE.get(scope_key)
+        if cached is not None:
+            return dict(cached)
+    path = _latest_ref_meta_path(str(udid), norm_sess)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            with _REF_META_LOCK:
+                _REF_META_CACHE[scope_key] = data
+            return dict(data)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def load_ref_meta_by_frame(frame_id: str) -> dict[str, Any] | None:
+    """Load cached reference metadata indexed by `frame_id`."""
+    if not frame_id:
+        return None
+    with _REF_META_LOCK:
+        cached = _REF_META_CACHE.get(str(frame_id))
+        return dict(cached) if cached is not None else None
+
+
+def slot_frame_meets_resolution(frame: Any, requested_max_width: int) -> bool:
+    """Return True when a FrameSlot frame satisfies `requested_max_width` within an 85% tolerance.
+
+    Returns False if `frame` is None or `requested_max_width <= 0` (native full resolution requested).
+    """
+    if frame is None:
+        return False
+    if int(requested_max_width) <= 0:
+        return False
+    width = getattr(frame, "width", 0) or 0
+    return float(width) >= float(requested_max_width) * 0.85
 
 
 def _load_font(size: int = 18) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
@@ -282,6 +429,8 @@ def annotate_som(
         "path": os.path.abspath(dest),
         "width": img_w,
         "height": img_h,
+        "original_width": orig_w,
+        "original_height": orig_h,
         "bytes": os.path.getsize(dest),
         "marks": len(legend),
         "legend": legend,
@@ -365,10 +514,13 @@ def wait_until_stable(
     source = "poll_fallback"
     first_slot_frame = None
     if slot is not None:
-        first_slot_frame = slot.get_latest(max_age_ms=1500.0)
+        if slot.stream_alive:
+            first_slot_frame = slot.get_latest(max_age_ms=None)
+        else:
+            first_slot_frame = slot.get_latest(max_age_ms=1500.0)
         if first_slot_frame is None:
             wait_s = min(0.25, max(0.01, deadline - time.perf_counter()))
-            first_slot_frame = slot.wait_next(0, wait_s)
+            first_slot_frame = slot.wait_next(slot.seq, wait_s)
         if first_slot_frame is not None:
             source = "stream_slot"
             if screen_size is None and first_slot_frame.screen_size:
@@ -406,12 +558,17 @@ def wait_until_stable(
             remaining = deadline - time.perf_counter()
             if remaining <= 0.0:
                 break
-            cur_frame = slot.wait_next(cur_frame.seq, min(remaining, 0.35))
-            if cur_frame is None:
-                # Stream stalled before deadline: fall back to screenshot polling if backend is available
-                if backend is not None and (deadline - time.perf_counter()) > 0.0:
+            next_frame = slot.wait_next(cur_frame.seq, min(remaining, 0.20))
+            if next_frame is None:
+                if slot.stream_alive:
+                    # Live stream emitted no new frame for 200ms -> screen is static
+                    stable = True
+                    last_mad = 0.0
+                elif backend is not None and (deadline - time.perf_counter()) > 0.0:
+                    # Disconnected/stalled stream before deadline -> fall back to screenshot polling
                     source = "poll_fallback"
                 break
+            cur_frame = next_frame
 
     if not stable and source == "poll_fallback" and backend is not None:
         while True:
@@ -452,6 +609,8 @@ def wait_until_stable(
             saved_info = compress_jpeg_bytes(last_jpeg, out_path=out_path, max_width=max_width, quality=quality)
         else:
             saved_info = _save_pil_jpeg(last_img, out_path=out_path, max_width=max_width, quality=quality)
+        from .daemon import current_session
+
         fg_app = _probe_backend_fg_app(backend)
         save_ref_meta(
             saved_info["path"],
@@ -459,6 +618,9 @@ def wait_until_stable(
             fg_app=fg_app,
             frame_id=last_frame_id,
             udid=device.udid,
+            output_size=(saved_info["width"], saved_info["height"]),
+            native_pixel_size=(saved_info["original_width"], saved_info["original_height"]),
+            session=current_session(),
         )
 
     res: dict[str, Any] = {

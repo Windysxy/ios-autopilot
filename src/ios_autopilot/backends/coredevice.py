@@ -9,9 +9,13 @@ infers real logical screen dimensions dynamically instead of hardcoding.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
 import re
+import socket
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -42,6 +46,351 @@ _KNOWN_PIXEL_TO_POINTS: dict[tuple[int, int], tuple[int, int]] = {
     (828, 1792): (414, 896),    # iPhone XR / 11
     (750, 1334): (375, 667),    # iPhone SE (2nd/3rd) / 8
 }
+
+_TUNNELD_CACHE_LOCK = threading.Lock()
+_TUNNELD_CACHE: dict[tuple[str, int], tuple[float, bool]] = {}
+_TUNNELD_CACHE_TTL_SEC = 5.0
+
+
+def _reset_tunneld_cache() -> None:
+    """Clear the cached tunneld reachability probe results (primarily for tests)."""
+    with _TUNNELD_CACHE_LOCK:
+        _TUNNELD_CACHE.clear()
+
+
+def transform_logical_to_digitizer(
+    pt_x: float,
+    pt_y: float,
+    win_w: float,
+    win_h: float,
+    orientation: str = "PORTRAIT",
+) -> tuple[float, float] | None:
+    """Map logical screen points to normalized [0..1] portrait-physical digitizer coordinates.
+
+    Returns ``None`` for ambiguous orientations (e.g. ``FACEUP``, ``FACEDOWN``, ``UNKNOWN``)
+    so callers can safely fall back to WDA ``/actions`` instead of tapping the wrong spot.
+    """
+    nx = max(0.0, min(1.0, float(pt_x) / max(1.0, float(win_w))))
+    ny = max(0.0, min(1.0, float(pt_y) / max(1.0, float(win_h))))
+
+    norm = re.sub(r"[\s-]+", "_", (orientation or "").strip().upper())
+    if norm in (
+        "PORTRAIT",
+        "UIA_DEVICE_ORIENTATION_PORTRAIT",
+        "UIDEVICEORIENTATIONPORTRAIT",
+        "UIINTERFACEORIENTATIONPORTRAIT",
+    ):
+        return (nx, ny)
+    if norm in (
+        "PORTRAIT_UPSIDE_DOWN",
+        "PORTRAIT_UPSIDEDOWN",
+        "UIA_DEVICE_ORIENTATION_PORTRAIT_UPSIDEDOWN",
+        "UIA_DEVICE_ORIENTATION_PORTRAIT_UPSIDE_DOWN",
+        "UIDEVICEORIENTATIONPORTRAITUPSIDEDOWN",
+        "UIINTERFACEORIENTATIONPORTRAITUPSIDEDOWN",
+    ):
+        return (1.0 - nx, 1.0 - ny)
+    # NOTE: Apple UIKit / WDA defines UIDeviceOrientation opposite to UIInterfaceOrientation!
+    # Portrait physical digitizer axes: u=0..1 (left->right), v=0..1 (notch/top -> home/bottom).
+    #
+    # Notch-left / Home-right (device rotated 90 deg CCW from portrait):
+    #   - UIInterfaceOrientationLandscapeRight / HOME_RIGHT / LANDSCAPE_RIGHT
+    #   - UIDeviceOrientationLandscapeLeft / UIA_DEVICE_ORIENTATION_LANDSCAPELEFT
+    #   Logical (0, 0) [top-left] sits at physical portrait top-right (u=1, v=0);
+    #   logical +x moves down portrait (+v), logical +y moves left portrait (-u)
+    #   => (u, v) = (1.0 - ny, nx).
+    if norm in (
+        "HOME_RIGHT",
+        "LANDSCAPE_RIGHT",
+        "LANDSCAPERIGHT",
+        "UIINTERFACEORIENTATIONLANDSCAPERIGHT",
+        "UIINTERFACE_ORIENTATION_LANDSCAPE_RIGHT",
+        "UIA_DEVICE_ORIENTATION_LANDSCAPELEFT",
+        "UIA_DEVICE_ORIENTATION_LANDSCAPE_LEFT",
+        "UIDEVICEORIENTATIONLANDSCAPELEFT",
+    ):
+        return (1.0 - ny, nx)
+    # Notch-right / Home-left (device rotated 90 deg CW from portrait):
+    #   - UIInterfaceOrientationLandscapeLeft / HOME_LEFT / LANDSCAPE_LEFT
+    #   - UIDeviceOrientationLandscapeRight / UIA_DEVICE_ORIENTATION_LANDSCAPERIGHT
+    #   Logical (0, 0) [top-left] sits at physical portrait bottom-left (u=0, v=1);
+    #   logical +x moves up portrait (-v), logical +y moves right portrait (+u)
+    #   => (u, v) = (ny, 1.0 - nx).
+    if norm in (
+        "HOME_LEFT",
+        "LANDSCAPE_LEFT",
+        "LANDSCAPELEFT",
+        "UIINTERFACEORIENTATIONLANDSCAPELEFT",
+        "UIINTERFACE_ORIENTATION_LANDSCAPE_LEFT",
+        "UIA_DEVICE_ORIENTATION_LANDSCAPERIGHT",
+        "UIA_DEVICE_ORIENTATION_LANDSCAPE_RIGHT",
+        "UIDEVICEORIENTATIONLANDSCAPERIGHT",
+    ):
+        return (ny, 1.0 - nx)
+    return None
+
+
+def is_tunneld_running(
+    host: str = "127.0.0.1",
+    port: int = 49151,
+    timeout: float = 0.25,
+) -> bool:
+    """Fast TCP probe for `pymobiledevice3 remote tunneld`, cached briefly (~5s)."""
+    key = (host, int(port))
+    now = time.monotonic()
+    with _TUNNELD_CACHE_LOCK:
+        cached = _TUNNELD_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _TUNNELD_CACHE_TTL_SEC:
+            return cached[1]
+
+    running = False
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            running = True
+    except OSError:
+        running = False
+
+    with _TUNNELD_CACHE_LOCK:
+        _TUNNELD_CACHE[key] = (time.monotonic(), running)
+    return running
+
+
+def has_inprocess_pymobiledevice3() -> bool:
+    """Return True if `pymobiledevice3` is importable in the current Python environment."""
+    try:
+        import pymobiledevice3  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class CoreDeviceHidPool:
+    """Persistent background asyncio event-loop pool for in-process IndigoHID touch injection.
+
+    Runs on a dedicated daemon thread (`iap-coredevice-hid`) so synchronous callers in
+    `WDABackend` (Mode B) and `CoreDeviceBackend` (L3) can dispatch low-latency touch
+    events without spawning a subprocess per tap or conflicting with active event loops.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._services: dict[str, tuple[Any, Any]] = {}
+
+    def can_use_fast_hid(self, udid: str, *, has_wda: bool) -> bool:
+        """Enforce single-tunnel safety: never open a second userspace RSD tunnel alongside WDA."""
+        if not udid:
+            return False
+        raw = os.environ.get("IAP_COREDEVICE_FAST_HID", "").strip().lower()
+        if raw in ("0", "false", "no"):
+            return False
+        if not has_inprocess_pymobiledevice3():
+            return False
+        if has_wda:
+            return is_tunneld_running()
+        return True
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and not self._loop.is_closed() and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            loop = asyncio.new_event_loop()
+            started = threading.Event()
+
+            def _runner() -> None:
+                asyncio.set_event_loop(loop)
+                started.set()
+                loop.run_forever()
+
+            thread = threading.Thread(target=_runner, name="iap-coredevice-hid", daemon=True)
+            thread.start()
+            started.wait(timeout=2.0)
+            self._loop = loop
+            self._thread = thread
+            return loop
+
+    @staticmethod
+    async def _maybe_await(res: Any) -> Any:
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    async def _open_hid_service(self, udid: str) -> tuple[Any, Any]:
+        """Connect to the device's CoreDevice HID service via tunneld (or userspace RSD)."""
+        import pymobiledevice3  # noqa: F401
+        from pymobiledevice3.tunneld.api import async_get_tunneld_devices
+
+        rsd: Any = None
+        devices = await async_get_tunneld_devices()
+        for cand in devices or []:
+            cand_udid = getattr(cand, "udid", None)
+            if cand_udid == udid:
+                rsd = cand
+            else:
+                close_fn = getattr(cand, "close", None)
+                if callable(close_fn):
+                    try:
+                        await self._maybe_await(close_fn())
+                    except Exception:
+                        pass
+        if rsd is None:
+            raise BackendError(f"No active tunneld RSD device found for UDID {udid}.")
+
+        hid_cls: Any = None
+        for mod_path, cls_names in (
+            ("pymobiledevice3.services.core_device.hid", ("CoreDeviceHidService", "HidService")),
+            ("pymobiledevice3.services.core_device.indigo_hid", ("IndigoHidService", "CoreDeviceHidService")),
+        ):
+            try:
+                mod = __import__(mod_path, fromlist=list(cls_names))
+                for name in cls_names:
+                    cand_cls = getattr(mod, name, None)
+                    if cand_cls is not None:
+                        hid_cls = cand_cls
+                        break
+                if hid_cls is not None:
+                    break
+            except ImportError:
+                continue
+
+        if hid_cls is None:
+            close_fn = getattr(rsd, "close", None)
+            if callable(close_fn):
+                try:
+                    await self._maybe_await(close_fn())
+                except Exception:
+                    pass
+            raise BackendError("Installed `pymobiledevice3` does not expose a CoreDevice HID service.")
+
+        service = hid_cls(rsd)
+        connect_fn = getattr(service, "connect", None)
+        if callable(connect_fn):
+            await self._maybe_await(connect_fn())
+        return (rsd, service)
+
+    async def _get_service(self, udid: str) -> Any:
+        entry = self._services.get(udid)
+        if entry is not None:
+            return entry[1]
+        rsd, service = await self._open_hid_service(udid)
+        self._services[udid] = (rsd, service)
+        return service
+
+    async def _evict_service(self, udid: str) -> None:
+        entry = self._services.pop(udid, None)
+        if entry is None:
+            return
+        rsd, service = entry
+        for obj in (service, rsd):
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    await self._maybe_await(close_fn())
+                except Exception:
+                    pass
+
+    async def _dispatch_tap(self, service: Any, u: float, v: float) -> Any:
+        for meth_name in ("tap", "send_tap"):
+            fn = getattr(service, meth_name, None)
+            if callable(fn):
+                return await self._maybe_await(fn(u, v))
+        raise BackendError("CoreDevice HID service has no tap method.")
+
+    async def _dispatch_drag(
+        self,
+        service: Any,
+        u1: float,
+        v1: float,
+        u2: float,
+        v2: float,
+        duration_s: float,
+    ) -> Any:
+        for meth_name in ("drag", "send_drag"):
+            fn = getattr(service, meth_name, None)
+            if callable(fn):
+                try:
+                    return await self._maybe_await(fn(u1, v1, u2, v2, duration=duration_s))
+                except TypeError:
+                    return await self._maybe_await(fn(u1, v1, u2, v2))
+        raise BackendError("CoreDevice HID service has no drag method.")
+
+    async def _async_tap(self, udid: str, u: float, v: float) -> dict[str, Any]:
+        try:
+            service = await self._get_service(udid)
+            await self._dispatch_tap(service, u, v)
+            return {"ok": True, "u": u, "v": v}
+        except Exception:
+            await self._evict_service(udid)
+            raise
+
+    async def _async_drag(
+        self,
+        udid: str,
+        u1: float,
+        v1: float,
+        u2: float,
+        v2: float,
+        duration_s: float,
+    ) -> dict[str, Any]:
+        try:
+            service = await self._get_service(udid)
+            await self._dispatch_drag(service, u1, v1, u2, v2, duration_s)
+            return {"ok": True, "from": [u1, v1], "to": [u2, v2], "duration_s": duration_s}
+        except Exception:
+            await self._evict_service(udid)
+            raise
+
+    def tap(self, udid: str, u: float, v: float, timeout: float = 5.0) -> dict[str, Any]:
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(self._async_tap(udid, float(u), float(v)), loop)
+        return fut.result(timeout=timeout)
+
+    def drag(
+        self,
+        udid: str,
+        u1: float,
+        v1: float,
+        u2: float,
+        v2: float,
+        duration_s: float = 0.35,
+        timeout: float = 8.0,
+    ) -> dict[str, Any]:
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(
+            self._async_drag(udid, float(u1), float(v1), float(u2), float(v2), float(duration_s)),
+            loop,
+        )
+        return fut.result(timeout=timeout)
+
+    def close(self, udid: str | None = None) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self._services.clear()
+            return
+
+        async def _cleanup() -> None:
+            targets = [udid] if udid is not None else list(self._services.keys())
+            for u in targets:
+                await self._evict_service(u)
+
+        try:
+            asyncio.run_coroutine_threadsafe(_cleanup(), loop).result(timeout=2.0)
+        except Exception:
+            pass
+
+
+_HID_POOL_LOCK = threading.Lock()
+_HID_POOL: CoreDeviceHidPool | None = None
+
+
+def get_hid_pool() -> CoreDeviceHidPool:
+    """Return the process-wide singleton `CoreDeviceHidPool`."""
+    global _HID_POOL
+    with _HID_POOL_LOCK:
+        if _HID_POOL is None:
+            _HID_POOL = CoreDeviceHidPool()
+        return _HID_POOL
 
 
 def infer_logical_points(px_w: int, px_h: int) -> tuple[int, int]:
@@ -170,11 +519,36 @@ class CoreDeviceBackend(IOSBackend):
         )
 
     def tap(self, x: int, y: int) -> dict[str, Any]:
-        pmd3 = self._require_pmd3()
         w, h = self.get_screen_size()
-        nx = max(0.0, min(1.0, x / float(max(1, w))))
-        ny = max(0.0, min(1.0, y / float(max(1, h))))
+        uv = transform_logical_to_digitizer(x, y, w, h, orientation="PORTRAIT")
+        nx, ny = (
+            uv
+            if uv is not None
+            else (
+                max(0.0, min(1.0, x / float(max(1, w)))),
+                max(0.0, min(1.0, y / float(max(1, h)))),
+            )
+        )
         t0 = time.perf_counter()
+
+        if uv is not None:
+            pool = get_hid_pool()
+            if pool.can_use_fast_hid(self.device.udid, has_wda=False):
+                try:
+                    pool.tap(self.device.udid, uv[0], uv[1])
+                    return {
+                        "ok": True,
+                        "x": x,
+                        "y": y,
+                        "normalized": [round(uv[0], 4), round(uv[1], 4)],
+                        "backend": self.name,
+                        "touch_channel": "indigohid",
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    }
+                except Exception:
+                    pass
+
+        pmd3 = self._require_pmd3()
         proc = run_cmd(
             [*pmd3, "developer", "core-device", "hid", "tap", *self._tunnel_args(), f"{nx:.4f}", f"{ny:.4f}"],
             timeout=15.0,
@@ -201,13 +575,44 @@ class CoreDeviceBackend(IOSBackend):
         )
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_s: float = 0.35) -> dict[str, Any]:
-        pmd3 = self._require_pmd3()
         w, h = self.get_screen_size()
-        nx1 = max(0.0, min(1.0, x1 / float(max(1, w))))
-        ny1 = max(0.0, min(1.0, y1 / float(max(1, h))))
-        nx2 = max(0.0, min(1.0, x2 / float(max(1, w))))
-        ny2 = max(0.0, min(1.0, y2 / float(max(1, h))))
+        uv1 = transform_logical_to_digitizer(x1, y1, w, h, orientation="PORTRAIT")
+        uv2 = transform_logical_to_digitizer(x2, y2, w, h, orientation="PORTRAIT")
+        nx1, ny1 = (
+            uv1
+            if uv1 is not None
+            else (
+                max(0.0, min(1.0, x1 / float(max(1, w)))),
+                max(0.0, min(1.0, y1 / float(max(1, h)))),
+            )
+        )
+        nx2, ny2 = (
+            uv2
+            if uv2 is not None
+            else (
+                max(0.0, min(1.0, x2 / float(max(1, w)))),
+                max(0.0, min(1.0, y2 / float(max(1, h)))),
+            )
+        )
         t0 = time.perf_counter()
+
+        if uv1 is not None and uv2 is not None:
+            pool = get_hid_pool()
+            if pool.can_use_fast_hid(self.device.udid, has_wda=False):
+                try:
+                    pool.drag(self.device.udid, uv1[0], uv1[1], uv2[0], uv2[1], duration_s=duration_s)
+                    return {
+                        "ok": True,
+                        "from": [x1, y1],
+                        "to": [x2, y2],
+                        "backend": self.name,
+                        "touch_channel": "indigohid",
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                    }
+                except Exception:
+                    pass
+
+        pmd3 = self._require_pmd3()
         proc = run_cmd(
             [
                 *pmd3,

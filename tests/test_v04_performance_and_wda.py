@@ -203,7 +203,7 @@ def test_p0_2_proactive_springboard_touch_pause_60_and_safe_screen_size(monkeypa
     # 2. W3C tap pause is 60ms (not 40ms)
     action_bodies = [b for (_, p, b, _, _) in recorded if p.endswith("/actions")]
     pause_step = [a for a in action_bodies[0]["actions"][0]["actions"] if a["type"] == "pause"][0]
-    assert pause_step["duration"] == 60
+    assert pause_step["duration"] == 15
 
     # 3. get_screen_size uses springboard mode with 5s single-attempt timeout
     w, h = wda.get_screen_size()

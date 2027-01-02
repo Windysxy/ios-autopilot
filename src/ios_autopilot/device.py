@@ -15,8 +15,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterator
-from datetime import date, datetime
+from collections.abc import Iterable, Iterator
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +26,139 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PHYS_UDID_RE = re.compile(r"^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})$")
 _SIM_UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 
+_CRASH_EXTENSIONS = (".ips", ".crash", ".ips.synced")
+_SIM_DEVICE_PATH_RE = re.compile(r"CoreSimulator/Devices/([^/\\\"\'\s]+)", re.IGNORECASE)
+_SIM_COALITION_UUID_RE = re.compile(
+    r"SimDevice\.([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})",
+    re.IGNORECASE,
+)
+_CRASH_FILENAME_TS_RE = re.compile(
+    r"^(?P<proc>.+?)-(?P<ts>\d{4}-\d{2}-\d{2}-\d{6})(?:\.[^.]+)?(?:\.ips(?:\.synced)?|\.crash)$",
+    re.IGNORECASE,
+)
+_LEGACY_PROCESS_RE = re.compile(r"^Process:\s*(?P<proc>.+?)\s*\[(?P<pid>\d+)\]", re.MULTILINE)
+_REAL_CRASH_SIGNALS = (
+    "exc_bad_access",
+    "exc_crash",
+    "exc_breakpoint",
+    "exc_bad_instruction",
+    "exc_arithmetic",
+    "exc_guard",
+    "exc_software",
+    "sigabrt",
+    "sigsegv",
+    "sigbus",
+    "sigtrap",
+    "sigill",
+    "sigfpe",
+)
+_JETSAM_TOKENS = (
+    "jetsam",
+    "memorystatus",
+    "exc_resource",
+    "per-process-limit",
+    "vm-pageshortage",
+    "highwater",
+)
+
 _DEVICE_CACHE_LOCK = threading.Lock()
 _DEVICE_CACHE: dict[tuple[str, str], tuple[float, DeviceInfo]] = {}
 _SCOPED_DEVICE: contextvars.ContextVar[DeviceInfo | None] = contextvars.ContextVar("iap_scoped_device", default=None)
+
+_SIM_PID_BUNDLE_LOCK = threading.Lock()
+_SIM_PID_BUNDLE_CACHE: dict[tuple[str, int], tuple[float, str]] = {}
+_SIM_PID_BUNDLE_TTL_SEC = 30.0
+_SIM_PID_BUNDLE_MAX_ENTRIES = 256
+_SIM_LAUNCHCTL_UIKIT_RE = re.compile(r"^UIKitApplication:([^\[\s]+)")
+_SIM_LAUNCHCTL_APP_RE = re.compile(r"^application\.(.+?)\.\d+\.\d+(?:\[.*)?$")
+_SIM_REVERSE_DNS_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$")
+
+
+def invalidate_sim_pid_bundle_cache() -> None:
+    """Clear the in-process `(udid, pid) -> bundle_id` Simulator cache."""
+    with _SIM_PID_BUNDLE_LOCK:
+        _SIM_PID_BUNDLE_CACHE.clear()
+
+
+def _parse_launchctl_bundle_id(label: str) -> str | None:
+    cleaned = (label or "").strip()
+    if not cleaned:
+        return None
+    m_uikit = _SIM_LAUNCHCTL_UIKIT_RE.match(cleaned)
+    if m_uikit:
+        return m_uikit.group(1).strip() or None
+    m_app = _SIM_LAUNCHCTL_APP_RE.match(cleaned)
+    if m_app:
+        return m_app.group(1).strip() or None
+    stripped = re.sub(r"\[.*$", "", cleaned).strip()
+    if stripped and _SIM_REVERSE_DNS_RE.match(stripped):
+        return stripped
+    return None
+
+
+def sim_pid_to_bundle_id(udid: str, pid: int | None) -> str | None:
+    """Resolve a Simulator process PID to its bundle ID via `launchctl list` with a 30s TTL cache."""
+    target_udid = (udid or "").strip()
+    if not target_udid or pid is None or isinstance(pid, bool):
+        return None
+    try:
+        target_pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if target_pid <= 0:
+        return None
+
+    key = (target_udid, target_pid)
+    now = time.monotonic()
+    with _SIM_PID_BUNDLE_LOCK:
+        hit = _SIM_PID_BUNDLE_CACHE.get(key)
+        if hit is not None:
+            if (now - hit[0]) < _SIM_PID_BUNDLE_TTL_SEC:
+                return hit[1]
+            _SIM_PID_BUNDLE_CACHE.pop(key, None)
+
+    xcrun = find_executable("xcrun") or "xcrun"
+    try:
+        proc = run_cmd([xcrun, "simctl", "spawn", target_udid, "launchctl", "list"], timeout=4.0)
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+
+    resolved: str | None = None
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid_col, _status_col, label = parts[0], parts[1], parts[2].strip()
+        if pid_col == "-" or pid_col.upper() == "PID":
+            continue
+        try:
+            line_pid = int(pid_col)
+        except ValueError:
+            continue
+        if line_pid != target_pid:
+            continue
+        resolved = _parse_launchctl_bundle_id(label)
+        break
+
+    if not resolved:
+        return None
+
+    ts = time.monotonic()
+    with _SIM_PID_BUNDLE_LOCK:
+        if len(_SIM_PID_BUNDLE_CACHE) >= _SIM_PID_BUNDLE_MAX_ENTRIES:
+            expired = [k for k, (t, _) in _SIM_PID_BUNDLE_CACHE.items() if (ts - t) >= _SIM_PID_BUNDLE_TTL_SEC]
+            for k in expired:
+                _SIM_PID_BUNDLE_CACHE.pop(k, None)
+            while len(_SIM_PID_BUNDLE_CACHE) >= _SIM_PID_BUNDLE_MAX_ENTRIES:
+                oldest_key = min(_SIM_PID_BUNDLE_CACHE.items(), key=lambda item: item[1][0])[0]
+                _SIM_PID_BUNDLE_CACHE.pop(oldest_key, None)
+        _SIM_PID_BUNDLE_CACHE[key] = (ts, resolved)
+    return resolved
 
 
 def _device_cache_ttl() -> float:
@@ -430,6 +560,7 @@ def sim_shutdown(udid: str) -> dict[str, Any]:
     """Shut down a running simulator."""
     run_cmd(["xcrun", "simctl", "shutdown", udid], timeout=30.0, check=False)
     invalidate_device_cache()
+    invalidate_sim_pid_bundle_cache()
     return {"ok": True, "udid": udid, "state": "shutdown"}
 
 
@@ -665,11 +796,665 @@ def physical_launch(
 
 def _classify_crash_filename(name: str) -> str:
     low = name.lower()
-    if "jetsam" in low or "oom" in low or "exc_resource" in low:
+    if "jetsam" in low or "oom" in low or "exc_resource" in low or "memorystatus" in low:
         return "jetsam_oom"
-    if low.endswith((".ips", ".crash", ".ips.synced")):
+    if low.endswith(_CRASH_EXTENSIONS):
         return "app_crash"
     return "other"
+
+
+def _kind_to_crash_type(kind: str) -> str:
+    return "jetsam" if kind == "jetsam_oom" else "crash"
+
+
+def _parse_crash_filename_meta(name: str) -> tuple[str, str]:
+    m = _CRASH_FILENAME_TS_RE.match(name)
+    if not m:
+        return ("", "")
+    return (m.group("proc").strip(), m.group("ts").strip())
+
+
+def _parse_ips_timestamp_epoch(ts: str, fallback_mtime: float = 0.0) -> float:
+    raw = (ts or "").strip()
+    if not raw:
+        return fallback_mtime
+    # Handle YYYY-MM-DD-HHMMSS (from filenames)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}-\d{6}", raw):
+        try:
+            dt = datetime.strptime(raw, "%Y-%m-%d-%H%M%S").replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    # Normalize trailing Z or macOS " +0800" timezone offsets for fromisoformat
+    iso = raw.replace("Z", "+00:00")
+    tz_match = re.search(r"\s([+-]\d{2})(\d{2})$", iso)
+    if tz_match:
+        iso = iso[: tz_match.start()] + f"{tz_match.group(1)}:{tz_match.group(2)}"
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f %z", "%Y-%m-%d %H:%M:%S %z", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return fallback_mtime
+
+
+def _decode_ips_json(content: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Decode macOS/iOS `.ips` JSON (header + body pair, or single JSON object)."""
+    stripped = content.lstrip()
+    if not stripped.startswith("{"):
+        return ({}, {})
+
+    decoder = json.JSONDecoder()
+    try:
+        first, end_idx = decoder.raw_decode(stripped)
+        if isinstance(first, dict):
+            rest = stripped[end_idx:].lstrip()
+            if rest.startswith("{"):
+                try:
+                    second, _ = decoder.raw_decode(rest)
+                    if isinstance(second, dict):
+                        return (first, second)
+                except json.JSONDecodeError:
+                    return (first, {})
+            return (first, first)
+    except json.JSONDecodeError:
+        pass
+
+    # Line-by-line fallback if body is truncated or malformed
+    lines = content.splitlines()
+    header: dict[str, Any] = {}
+    body: dict[str, Any] = {}
+    if lines and lines[0].lstrip().startswith("{"):
+        try:
+            obj = json.loads(lines[0])
+            if isinstance(obj, dict):
+                header = obj
+        except json.JSONDecodeError:
+            pass
+        if len(lines) > 1:
+            try:
+                obj2 = json.loads("\n".join(lines[1:]))
+                if isinstance(obj2, dict):
+                    body = obj2
+            except json.JSONDecodeError:
+                pass
+    return (header, body)
+
+
+def _format_termination_reason(body: dict[str, Any]) -> str:
+    term = body.get("termination")
+    if isinstance(term, str):
+        return term.strip()
+    if isinstance(term, dict):
+        parts: list[str] = []
+        ns = str(term.get("namespace") or "").strip()
+        code = term.get("code")
+        indicator = str(term.get("indicator") or "").strip()
+        reason = str(term.get("reason") or "").strip()
+        reasons = term.get("reasons")
+        if ns:
+            parts.append(f"Namespace {ns}")
+        if code is not None and str(code) != "":
+            parts.append(f"Code {code}")
+        head = ", ".join(parts)
+        tail_parts: list[str] = []
+        if indicator:
+            tail_parts.append(indicator)
+        if reason and reason != indicator:
+            tail_parts.append(reason)
+        if isinstance(reasons, list):
+            for r in reasons:
+                rs = str(r).strip()
+                if rs and rs not in tail_parts:
+                    tail_parts.append(rs)
+        tail = " / ".join(tail_parts)
+        if head and tail:
+            return f"{head} {tail}"
+        return head or tail
+    if "largestProcess" in body:
+        return f"Jetsam OOM (largestProcess={body.get('largestProcess')})"
+    return ""
+
+
+def _classify_crash(
+    name: str,
+    header: dict[str, Any],
+    body: dict[str, Any],
+    content: str,
+    *,
+    exception_type: str = "",
+    termination_reason: str = "",
+) -> tuple[str, str]:
+    """Shared real-crash vs Jetsam classifier used by both physical and simulator `.ips` reports.
+
+    Returns `(kind, crash_type)` where `kind` is `"jetsam_oom" | "app_crash" | "other"`
+    and `crash_type` is `"jetsam" | "crash"`.
+    """
+    base_kind = _classify_crash_filename(name)
+    bug_type = str(header.get("bug_type") or body.get("bug_type") or "").strip()
+    header_names = f"{header.get('name') or ''} {header.get('app_name') or ''}".lower()
+
+    term = body.get("termination") if isinstance(body.get("termination"), dict) else {}
+    term_ns = str(term.get("namespace") or "").strip().lower()
+    term_reasons = term.get("reasons") if isinstance(term.get("reasons"), list) else []
+    term_blob = " ".join(
+        [
+            term_ns,
+            str(term.get("indicator") or ""),
+            str(term.get("reason") or ""),
+            " ".join(str(r) for r in term_reasons),
+        ]
+    ).lower()
+
+    exc_low = exception_type.lower()
+    reason_low = termination_reason.lower()
+
+    # 1. Explicit Jetsam / memorystatus signals (checked first because Jetsam files also end in .ips)
+    is_jetsam = (
+        base_kind == "jetsam_oom"
+        or bug_type == "298"
+        or "jetsam" in header_names
+        or "memorystatus" in header_names
+        or "largestProcess" in body
+        or term_ns in ("jetsam", "memorystatus")
+        or any(tok in term_blob or tok in reason_low or tok in exc_low for tok in _JETSAM_TOKENS)
+    )
+    if not is_jetsam:
+        for ln in content.splitlines()[:80]:
+            ln_low = ln.lower()
+            if (
+                "largest process:" in ln_low
+                or "namespace jetsam" in ln_low
+                or "jetsamevent" in ln_low
+                or "memorystatus" in ln_low
+            ):
+                is_jetsam = True
+                break
+    if is_jetsam:
+        return ("jetsam_oom", "jetsam")
+
+    # 2. Explicit real-crash signals (EXC_BAD_ACCESS, SIGABRT, EXC_BREAKPOINT, EXC_CRASH, etc.)
+    exc_obj = body.get("exception") if isinstance(body.get("exception"), dict) else {}
+    has_exc_fields = bool(exc_obj.get("type") or exc_obj.get("signal"))
+    is_real_crash = (
+        any(sig in exc_low or sig in reason_low for sig in _REAL_CRASH_SIGNALS)
+        or bug_type in ("309", "109")
+        or has_exc_fields
+        or base_kind == "app_crash"
+    )
+    if is_real_crash:
+        return ("app_crash", "crash")
+
+    return (base_kind, _kind_to_crash_type(base_kind))
+
+
+def _build_crash_summary_lines(
+    *,
+    header: dict[str, Any],
+    body: dict[str, Any],
+    raw_lines: list[str],
+    process: str,
+    bundle_id: str,
+    pid: int | None,
+    timestamp: str,
+    crash_type: str,
+    exception_type: str,
+    termination_reason: str,
+    max_lines: int = 45,
+) -> list[str]:
+    if not header and not body:
+        lines = [ln for ln in raw_lines if ln.strip()]
+        return lines[:max_lines] if max_lines > 0 else lines
+
+    out: list[str] = []
+    proc_desc = process or "unknown"
+    if pid is not None:
+        proc_desc += f" [{pid}]"
+    if bundle_id:
+        proc_desc += f" ({bundle_id})"
+    out.append(f"Process: {proc_desc}")
+    if timestamp:
+        out.append(f"Timestamp: {timestamp}")
+    out.append(f"Crash Type: {crash_type}")
+    if exception_type:
+        out.append(f"Exception Type: {exception_type}")
+    exc = body.get("exception") if isinstance(body.get("exception"), dict) else {}
+    subtype = str(exc.get("subtype") or "").strip()
+    if subtype:
+        out.append(f"Exception Subtype: {subtype}")
+    if termination_reason:
+        out.append(f"Termination Reason: {termination_reason}")
+    if "largestProcess" in body:
+        out.append(f"Largest Process: {body.get('largestProcess')}")
+
+    asi = body.get("asi")
+    if isinstance(asi, dict):
+        asi_count = 0
+        for key, vals in asi.items():
+            if isinstance(vals, list):
+                for item in vals:
+                    msg = str(item).strip()
+                    if msg:
+                        out.append(f"ASI ({key}): {msg}")
+                        asi_count += 1
+                        if asi_count >= 5:
+                            break
+            elif vals:
+                out.append(f"ASI ({key}): {vals}")
+                asi_count += 1
+            if asi_count >= 5:
+                break
+
+    threads = body.get("threads")
+    fault_idx = body.get("faultingThread")
+    if isinstance(threads, list) and isinstance(fault_idx, int) and 0 <= fault_idx < len(threads):
+        fault_thread = threads[fault_idx]
+        if isinstance(fault_thread, dict):
+            frames = fault_thread.get("frames")
+            used_images = body.get("usedImages") if isinstance(body.get("usedImages"), list) else []
+            if isinstance(frames, list) and frames:
+                out.append(f"Faulting Thread {fault_idx}:")
+                for i, fr in enumerate(frames[:8]):
+                    if not isinstance(fr, dict):
+                        continue
+                    img_name = ""
+                    img_idx = fr.get("imageIndex")
+                    if isinstance(img_idx, int) and 0 <= img_idx < len(used_images) and isinstance(used_images[img_idx], dict):
+                        img_name = str(used_images[img_idx].get("name") or "")
+                    sym = str(fr.get("symbol") or "").strip()
+                    off = fr.get("symbolLocation", fr.get("imageOffset", ""))
+                    if sym:
+                        frame_desc = f"  #{i} {img_name} {sym} + {off}".strip()
+                    else:
+                        frame_desc = f"  #{i} {img_name} + {off}".strip()
+                    out.append(frame_desc)
+
+    return out[:max_lines] if max_lines > 0 else out
+
+
+def _parse_ips_report(
+    name: str,
+    path: str,
+    content: str,
+    *,
+    max_lines: int = 45,
+    fallback_mtime: float = 0.0,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Parse a macOS/iOS `.ips` or legacy `.crash` report into a unified structured dict."""
+    lines = content.splitlines()
+    header, body = _decode_ips_json(content)
+    fname_proc, fname_ts = _parse_crash_filename_meta(name)
+
+    # Process name
+    proc_name = str(
+        body.get("procName")
+        or header.get("app_name")
+        or header.get("procName")
+        or body.get("largestProcess")
+        or header.get("name")
+        or ""
+    ).strip()
+
+    # PID
+    pid: int | None = None
+    for raw_pid in (body.get("pid"), header.get("pid")):
+        if raw_pid is not None and not isinstance(raw_pid, bool):
+            try:
+                pid = int(raw_pid)
+                break
+            except (TypeError, ValueError):
+                pass
+
+    # Bundle ID
+    bundle_info = body.get("bundleInfo") if isinstance(body.get("bundleInfo"), dict) else {}
+    coalition = str(body.get("coalitionName") or header.get("coalitionName") or "").strip()
+    bundle_id = str(
+        header.get("bundleID")
+        or body.get("bundleID")
+        or bundle_info.get("CFBundleIdentifier")
+        or ""
+    ).strip()
+    if not bundle_id and coalition and "SimDevice." not in coalition:
+        bundle_id = coalition
+
+    # Timestamp
+    timestamp = str(
+        body.get("captureTime")
+        or header.get("timestamp")
+        or body.get("timestamp")
+        or ""
+    ).strip()
+
+    # Exception type
+    exception_type = ""
+    exc = body.get("exception") if isinstance(body.get("exception"), dict) else {}
+    if exc.get("type") or exc.get("signal"):
+        exc_t = str(exc.get("type") or "").strip()
+        exc_s = str(exc.get("signal") or "").strip()
+        if exc_t and exc_s:
+            exception_type = f"{exc_t} ({exc_s})"
+        else:
+            exception_type = exc_t or exc_s
+
+    # Termination reason
+    termination_reason = _format_termination_reason(body)
+
+    # Legacy text fallback scanning (for `.crash` or truncated/non-JSON `.ips`)
+    if not proc_name or pid is None:
+        m_proc = _LEGACY_PROCESS_RE.search(content[:4096])
+        if m_proc:
+            if not proc_name:
+                proc_name = m_proc.group("proc").strip()
+            if pid is None:
+                try:
+                    pid = int(m_proc.group("pid"))
+                except ValueError:
+                    pass
+
+    for ln in lines[:80]:
+        stripped_ln = ln.strip()
+        low_ln = stripped_ln.lower()
+        if not bundle_id and low_ln.startswith("identifier:"):
+            bundle_id = stripped_ln.split(":", 1)[1].strip()
+        elif not timestamp and low_ln.startswith("date/time:"):
+            timestamp = stripped_ln.split(":", 1)[1].strip()
+        elif not exception_type and low_ln.startswith("exception type:"):
+            exception_type = stripped_ln.split(":", 1)[1].strip()
+        elif not termination_reason and low_ln.startswith("termination reason:"):
+            termination_reason = stripped_ln.split(":", 1)[1].strip()
+        elif low_ln.startswith("largest process:"):
+            largest = stripped_ln.split(":", 1)[1].strip()
+            if not proc_name and largest:
+                proc_name = largest
+            if not termination_reason:
+                termination_reason = f"Jetsam OOM (largestProcess={largest})"
+
+    if not proc_name:
+        proc_name = fname_proc
+    if not timestamp:
+        if fname_ts:
+            timestamp = fname_ts
+        elif fallback_mtime > 0:
+            timestamp = datetime.fromtimestamp(fallback_mtime, tz=timezone.utc).isoformat()
+
+    kind, crash_type = _classify_crash(
+        name,
+        header,
+        body,
+        content,
+        exception_type=exception_type,
+        termination_reason=termination_reason,
+    )
+    if crash_type == "jetsam" and not exception_type:
+        exception_type = "JetsamEvent"
+
+    # Backward-compatible concise `exception` field
+    if "largestProcess" in body:
+        exception = f"Jetsam OOM (largestProcess={body.get('largestProcess')})"
+    elif exception_type:
+        exception = exception_type
+    elif termination_reason:
+        exception = termination_reason
+    else:
+        exception = ""
+
+    summary_lines = _build_crash_summary_lines(
+        header=header,
+        body=body,
+        raw_lines=lines,
+        process=proc_name,
+        bundle_id=bundle_id,
+        pid=pid,
+        timestamp=timestamp,
+        crash_type=crash_type,
+        exception_type=exception_type,
+        termination_reason=termination_reason,
+        max_lines=max_lines,
+    )
+
+    entry: dict[str, Any] = {
+        "name": name,
+        "path": path,
+        "process": proc_name,
+        "bundle_id": bundle_id,
+        "pid": pid,
+        "timestamp": timestamp,
+        "crash_type": crash_type,
+        "exception_type": exception_type,
+        "termination_reason": termination_reason,
+        "summary_lines": summary_lines,
+        # Backward-compatible fields shared with existing physical crash callers
+        "kind": kind,
+        "is_jetsam_oom": crash_type == "jetsam",
+        "exception": exception,
+    }
+    return (entry, header, body)
+
+
+def _extract_simulator_udids(header: dict[str, Any], body: dict[str, Any], content: str) -> set[str]:
+    udids: set[str] = set()
+    candidates: list[str] = []
+    for obj in (header, body):
+        if not isinstance(obj, dict):
+            continue
+        for key in ("procPath", "coalitionName", "path"):
+            val = obj.get(key)
+            if isinstance(val, str) and val:
+                candidates.append(val)
+        used_images = obj.get("usedImages")
+        if isinstance(used_images, list):
+            for img in used_images:
+                if isinstance(img, dict):
+                    p = img.get("path")
+                    if isinstance(p, str) and p:
+                        candidates.append(p)
+    for text in candidates:
+        for m in _SIM_DEVICE_PATH_RE.finditer(text):
+            udids.add(m.group(1).lower())
+        for m in _SIM_COALITION_UUID_RE.finditer(text):
+            udids.add(m.group(1).lower())
+    unescaped = content.replace("\\/", "/") if "\\/" in content else content
+    for m in _SIM_DEVICE_PATH_RE.finditer(unescaped):
+        udids.add(m.group(1).lower())
+    for m in _SIM_COALITION_UUID_RE.finditer(unescaped):
+        udids.add(m.group(1).lower())
+    return udids
+
+
+def _is_macos_host_report(header: dict[str, Any], body: dict[str, Any], content: str) -> bool:
+    unescaped = content.replace("\\/", "/") if "\\/" in content else content
+    if "coresimulator" in unescaped.lower():
+        return False
+    for obj in (header, body):
+        if not isinstance(obj, dict):
+            continue
+        plat = obj.get("platform")
+        if plat == 1 or (isinstance(plat, str) and plat.strip().lower() in ("1", "macos")):
+            return True
+        proc_path = str(obj.get("procPath") or "").strip()
+        if proc_path.startswith(("/Applications/", "/System/Applications/", "/System/Library/CoreServices/", "/usr/libexec/")):
+            return True
+    return False
+
+
+def _report_matches_pid(pid: int, parsed_pid: int | None, body: dict[str, Any]) -> bool:
+    if parsed_pid is not None and parsed_pid == pid:
+        return True
+    procs = body.get("processes")
+    if isinstance(procs, list):
+        for item in procs:
+            if isinstance(item, dict):
+                raw_p = item.get("pid")
+                if raw_p is not None and not isinstance(raw_p, bool):
+                    try:
+                        if int(raw_p) == pid:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+    return False
+
+
+def _matches_simulator_scope(
+    udid: str,
+    pid: int | None,
+    parsed_pid: int | None,
+    header: dict[str, Any],
+    body: dict[str, Any],
+    content: str,
+) -> bool:
+    """Strict Simulator UDID scoping (R1-5 / R2-5): reject other simulators & macOS host apps."""
+    target_low = (udid or "").strip().lower()
+    found_udids = _extract_simulator_udids(header, body, content)
+    coalition = str(body.get("coalitionName") or header.get("coalitionName") or "").lower()
+    udid_match = bool(target_low) and (
+        target_low in found_udids or (len(target_low) >= 8 and target_low in coalition)
+    )
+
+    # Report explicitly references one or more Simulator UDIDs, and none is ours -> reject!
+    if found_udids and not udid_match:
+        return False
+    if udid_match:
+        return True
+
+    # Fallback: explicit PID match (when report lacks CoreSimulator/Devices/<UDID>), excluding macOS host apps
+    if pid is not None and _report_matches_pid(pid, parsed_pid, body):
+        if _is_macos_host_report(header, body, content):
+            return False
+        return True
+
+    return False
+
+
+def _matches_process_filter(
+    process: str | None,
+    entry: dict[str, Any],
+    header: dict[str, Any],
+    body: dict[str, Any],
+) -> bool:
+    if not process or not process.strip():
+        return True
+    q = process.strip().lower()
+    haystacks = [
+        str(entry.get("process") or ""),
+        str(entry.get("bundle_id") or ""),
+        str(entry.get("name") or ""),
+        str(header.get("app_name") or ""),
+        str(header.get("name") or ""),
+        str(header.get("bundleID") or ""),
+        str(body.get("procName") or ""),
+        str(body.get("coalitionName") or ""),
+        str(body.get("largestProcess") or ""),
+    ]
+    return any(q in h.lower() for h in haystacks if h)
+
+
+def sim_crash_list(
+    udid: str,
+    limit: int = 20,
+    process: str | None = None,
+    *,
+    pid: int | None = None,
+    reports_dir: Path | str | None = None,
+    max_lines: int = 45,
+) -> list[dict[str, Any]]:
+    """List and parse macOS DiagnosticReports `.ips` crashes scoped strictly to a Simulator UDID."""
+    base_dir = (
+        Path(os.path.expanduser(str(reports_dir)))
+        if reports_dir is not None
+        else Path.home() / "Library" / "Logs" / "DiagnosticReports"
+    )
+    if not base_dir.is_dir():
+        return []
+
+    matched: list[tuple[float, float, str, dict[str, Any]]] = []
+    try:
+        candidates = list(base_dir.iterdir())
+    except OSError:
+        return []
+
+    for fpath in candidates:
+        try:
+            if not fpath.is_file():
+                continue
+        except OSError:
+            continue
+        name = fpath.name
+        if not name.lower().endswith(_CRASH_EXTENSIONS):
+            continue
+        try:
+            stat = fpath.stat()
+            content = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        entry, header, body = _parse_ips_report(
+            name=name,
+            path=str(fpath),
+            content=content,
+            max_lines=max_lines,
+            fallback_mtime=stat.st_mtime,
+        )
+        if not _matches_simulator_scope(udid, pid, entry["pid"], header, body, content):
+            continue
+        if not _matches_process_filter(process, entry, header, body):
+            continue
+
+        ts_epoch = _parse_ips_timestamp_epoch(entry["timestamp"], fallback_mtime=stat.st_mtime)
+        matched.append((ts_epoch, stat.st_mtime, name, entry))
+
+    # Newest first by parsed crash timestamp, breaking ties by mtime and filename
+    matched.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    entries = [item[3] for item in matched]
+    return entries[:limit] if limit > 0 else entries
+
+
+def sim_crash_latest(
+    udid: str,
+    process: str | None = None,
+    max_lines: int = 45,
+    *,
+    pid: int | None = None,
+    reports_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Read and summarize the latest crash / Jetsam report for a Simulator UDID."""
+    entries = sim_crash_list(
+        udid,
+        limit=1,
+        process=process,
+        pid=pid,
+        reports_dir=reports_dir,
+        max_lines=max_lines,
+    )
+    if not entries:
+        return {"ok": True, "udid": udid, "found": False, "message": "No matching crash reports found."}
+
+    latest = entries[0]
+    excerpt = "\n".join(latest.get("summary_lines") or [])
+    try:
+        raw_text = Path(latest["path"]).read_text(encoding="utf-8", errors="replace")
+        raw_lines = raw_text.splitlines()
+        excerpt = "\n".join(raw_lines[:max_lines] if max_lines > 0 else raw_lines)
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "udid": udid,
+        "found": True,
+        "file": latest,
+        **latest,
+        "excerpt": excerpt,
+    }
 
 
 def crash_list(udid: str, limit: int = 20, process: str | None = None) -> list[dict[str, Any]]:
@@ -684,15 +1469,27 @@ def crash_list(udid: str, limit: int = 20, process: str | None = None) -> list[d
         if not name or name.endswith("/"):
             continue
         base = os.path.basename(name)
-        if not any(base.lower().endswith(ext) for ext in (".ips", ".crash", ".ips.synced")):
+        if not any(base.lower().endswith(ext) for ext in _CRASH_EXTENSIONS):
             continue
         if process and process.lower() not in base.lower():
             continue
+        kind = _classify_crash_filename(base)
+        crash_type = _kind_to_crash_type(kind)
+        fname_proc, fname_ts = _parse_crash_filename_meta(base)
         entries.append(
             {
                 "path": name,
                 "name": base,
-                "kind": _classify_crash_filename(base),
+                "kind": kind,
+                "crash_type": crash_type,
+                "is_jetsam_oom": crash_type == "jetsam",
+                "process": fname_proc,
+                "bundle_id": "",
+                "pid": None,
+                "timestamp": fname_ts,
+                "exception_type": "",
+                "termination_reason": "",
+                "summary_lines": [],
             }
         )
     # Filenames embed YYYY-MM-DD-HHMMSS timestamps; reverse sort surfaces newest first
@@ -700,18 +1497,13 @@ def crash_list(udid: str, limit: int = 20, process: str | None = None) -> list[d
     return entries[:limit] if limit > 0 else entries
 
 
-def crash_latest(udid: str, process: str | None = None, max_lines: int = 45) -> dict[str, Any]:
-    """Pull and summarize the latest crash / Jetsam report from a physical device."""
-    entries = crash_list(udid, limit=1, process=process)
-    if not entries:
-        return {"ok": True, "udid": udid, "found": False, "message": "No matching crash reports found."}
-
-    latest = entries[0]
+def _pull_physical_crash_content(udid: str, report_path: str) -> str:
     pmd3 = pymobiledevice3_cmd()
-    assert pmd3 is not None
+    if not pmd3:
+        raise DeviceError("`pymobiledevice3` is required to inspect device crash reports.")
     with tempfile.TemporaryDirectory(prefix="iap-crash-") as tmpdir:
         proc = run_cmd(
-            [*pmd3, "crash", "pull", "--udid", udid, tmpdir, latest["path"]],
+            [*pmd3, "crash", "pull", "--udid", udid, tmpdir, report_path],
             timeout=30.0,
         )
         pulled_files = sorted(Path(tmpdir).rglob("*"))
@@ -721,9 +1513,19 @@ def crash_latest(udid: str, process: str | None = None, max_lines: int = 45) -> 
                 content = p.read_text(encoding="utf-8", errors="replace")
                 break
         if not content and proc.returncode != 0:
-            raise DeviceError(f"Failed to pull crash report '{latest['path']}': {(proc.stderr or proc.stdout).strip()}")
+            raise DeviceError(f"Failed to pull crash report '{report_path}': {(proc.stderr or proc.stdout).strip()}")
+        return content
 
-    summary = _summarize_crash_content(latest["name"], latest["kind"], content, max_lines=max_lines)
+
+def crash_latest(udid: str, process: str | None = None, max_lines: int = 45) -> dict[str, Any]:
+    """Pull and summarize the latest crash / Jetsam report from a physical device."""
+    entries = crash_list(udid, limit=1, process=process)
+    if not entries:
+        return {"ok": True, "udid": udid, "found": False, "message": "No matching crash reports found."}
+
+    latest = entries[0]
+    content = _pull_physical_crash_content(udid, latest["path"])
+    summary = _summarize_crash_content(latest["name"], latest["kind"], content, max_lines=max_lines, path=latest["path"])
     return {
         "ok": True,
         "udid": udid,
@@ -733,53 +1535,311 @@ def crash_latest(udid: str, process: str | None = None, max_lines: int = 45) -> 
     }
 
 
-def _summarize_crash_content(name: str, kind: str, content: str, max_lines: int = 45) -> dict[str, Any]:
+def _summarize_crash_content(
+    name: str,
+    kind: str,
+    content: str,
+    max_lines: int = 45,
+    *,
+    path: str = "",
+) -> dict[str, Any]:
     """Extract concise summary (crash vs Jetsam OOM, process, exception, top lines)."""
+    entry, _header, _body = _parse_ips_report(name=name, path=path or name, content=content, max_lines=max_lines)
+    # Preserve caller-provided kind only if parser couldn't classify more specifically
+    if entry["kind"] == "other" and kind in ("jetsam_oom", "app_crash"):
+        entry["kind"] = kind
+        entry["crash_type"] = _kind_to_crash_type(kind)
+        entry["is_jetsam_oom"] = entry["crash_type"] == "jetsam"
+
     lines = content.splitlines()
-    detected_kind = kind
-    proc_name = ""
-    exception = ""
-
-    # Modern `.ips` files start with a 1-line JSON header followed by a JSON body
-    if lines and lines[0].lstrip().startswith("{"):
-        try:
-            header = json.loads(lines[0])
-            proc_name = str(header.get("app_name") or header.get("procName") or header.get("name") or "")
-            bug_type = str(header.get("bug_type") or "")
-            if bug_type == "298" or "jetsam" in str(header).lower():
-                detected_kind = "jetsam_oom"
-        except json.JSONDecodeError:
-            pass
-        if len(lines) > 1:
-            try:
-                body = json.loads("\n".join(lines[1:]))
-                exc = body.get("exception") or {}
-                if isinstance(exc, dict) and (exc.get("type") or exc.get("signal")):
-                    exception = f"{exc.get('type', '')} ({exc.get('signal', '')})".strip(" ()")
-                if not proc_name:
-                    proc_name = str(body.get("procName") or "")
-                if "largestProcess" in body:
-                    detected_kind = "jetsam_oom"
-                    exception = f"Jetsam OOM (largestProcess={body.get('largestProcess')})"
-            except json.JSONDecodeError:
-                pass
-
-    if not exception:
-        for ln in lines[:80]:
-            if any(k in ln for k in ("Exception Type:", "Termination Reason:", "Largest process:")):
-                exception = ln.strip()
-                if "jetsam" in ln.lower() or "largest process" in ln.lower():
-                    detected_kind = "jetsam_oom"
-                break
-
-    excerpt = lines[:max_lines]
+    excerpt = lines[:max_lines] if max_lines > 0 else lines
     return {
-        "kind": detected_kind,
-        "is_jetsam_oom": detected_kind == "jetsam_oom",
-        "process": proc_name,
-        "exception": exception,
+        **entry,
         "excerpt": "\n".join(excerpt),
     }
+
+
+def list_crash_ids(
+    device: DeviceInfo,
+    process: str | None = None,
+    *,
+    reports_dir: Path | str | None = None,
+) -> list[str]:
+    """Return current crash report filenames/IDs for baseline set-diff (clock-skew-free).
+
+    Returns `[]` gracefully on error so crash observation never fails an action.
+    """
+    is_sim = getattr(device, "is_simulator", device.kind == "simulator")
+    try:
+        if is_sim:
+            entries = sim_crash_list(device.udid, limit=0, process=process, reports_dir=reports_dir)
+        else:
+            entries = crash_list(device.udid, limit=0, process=process)
+    except Exception:
+        return []
+    return [str(e.get("name") or e.get("path") or "") for e in entries if e.get("name") or e.get("path")]
+
+
+def new_crashes_since(
+    device: DeviceInfo,
+    baseline_ids: Iterable[str],
+    *,
+    process: str | None = None,
+    pid: int | None = None,
+    reports_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return full parsed crash entries whose filename/ID is NOT in `baseline_ids`.
+
+    Uses pure filename/ID set-difference, making detection completely immune to
+    host-vs-device clock skew.
+    """
+    seen = {str(cid) for cid in baseline_ids if cid}
+    is_sim = getattr(device, "is_simulator", device.kind == "simulator")
+
+    if is_sim:
+        try:
+            entries = sim_crash_list(
+                device.udid,
+                limit=0,
+                process=process,
+                pid=pid,
+                reports_dir=reports_dir,
+            )
+        except Exception:
+            return []
+        return [e for e in entries if e.get("name") not in seen and e.get("path") not in seen]
+
+    try:
+        entries = crash_list(device.udid, limit=0, process=process)
+    except Exception:
+        return []
+
+    fresh = [e for e in entries if e.get("name") not in seen and e.get("path") not in seen]
+    parsed_results: list[dict[str, Any]] = []
+    for item in fresh:
+        try:
+            content = _pull_physical_crash_content(device.udid, item["path"])
+            parsed_entry, _hdr, _body = _parse_ips_report(
+                name=item["name"],
+                path=item["path"],
+                content=content,
+            )
+            parsed_results.append(parsed_entry)
+        except Exception:
+            parsed_results.append(item)
+    return parsed_results
+
+
+def get_app_pid(
+    device: DeviceInfo,
+    bundle_id: str,
+    *,
+    executable: str | None = None,
+) -> int | None:
+    """Lightweight probe for an app's current PID (returns None if not running or unavailable).
+
+    - Simulator: `xcrun simctl spawn <udid> launchctl list`
+    - Physical: `pymobiledevice3 processes pgrep --udid <udid> <exec>` (zero tunnel / zero DDI)
+    """
+    bid = (bundle_id or "").strip()
+    exec_name = (executable or "").strip()
+    if not bid and not exec_name:
+        return None
+
+    if not exec_name and bid:
+        try:
+            exec_name = resolve_bundle_executable(device, bid)
+        except Exception:
+            exec_name = bid.rsplit(".", 1)[-1]
+
+    is_sim = getattr(device, "is_simulator", device.kind == "simulator")
+    if is_sim:
+        xcrun = find_executable("xcrun") or "xcrun"
+        try:
+            proc = run_cmd([xcrun, "simctl", "spawn", device.udid, "launchctl", "list"], timeout=10.0)
+        except Exception:
+            return None
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+
+        exact_bundle_re = (
+            re.compile(rf"(?:^|[:.\s]){re.escape(bid)}(?:$|[\[\s]|\.\d)", re.IGNORECASE)
+            if bid
+            else None
+        )
+        exact_pids: list[int | None] = []
+        sub_bundle_pids: list[int | None] = []
+        exec_pids: list[int | None] = []
+
+        bid_low = bid.lower()
+        exec_low = exec_name.lower()
+
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            pid_col, _status_col, label = parts[0], parts[1], parts[2].strip()
+            if pid_col.upper() == "PID":
+                continue
+
+            parsed_pid: int | None = None
+            if pid_col != "-":
+                try:
+                    val = int(pid_col)
+                    if val > 0:
+                        parsed_pid = val
+                except ValueError:
+                    continue
+
+            label_low = label.lower()
+            if exact_bundle_re and exact_bundle_re.search(label):
+                exact_pids.append(parsed_pid)
+            elif bid_low and bid_low in label_low:
+                sub_bundle_pids.append(parsed_pid)
+            elif exec_low and exec_low in label_low:
+                exec_pids.append(parsed_pid)
+
+        for bucket in (exact_pids, sub_bundle_pids, exec_pids):
+            if bucket:
+                for p in bucket:
+                    if p is not None:
+                        return p
+                return None
+        return None
+
+    # Physical device: zero-tunnel / zero-DDI `pymobiledevice3 processes pgrep`
+    pmd3 = pymobiledevice3_cmd()
+    if not pmd3 or not exec_name:
+        return None
+    try:
+        proc = run_cmd([*pmd3, "processes", "pgrep", "--udid", device.udid, exec_name], timeout=10.0)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+
+    cleaned = _ANSI_RE.sub("", proc.stdout or "").strip()
+    if not cleaned:
+        return None
+
+    # Handle JSON output variants if any pymobiledevice3 version emits JSON
+    if cleaned.startswith("{") or cleaned.startswith("["):
+        try:
+            payload = json.loads(cleaned)
+            if isinstance(payload, dict):
+                exact_hit: int | None = None
+                first_hit: int | None = None
+                for k, v in payload.items():
+                    try:
+                        p = int(k)
+                    except (TypeError, ValueError):
+                        continue
+                    if p <= 0:
+                        continue
+                    if first_hit is None:
+                        first_hit = p
+                    pname = ""
+                    if isinstance(v, dict):
+                        pname = str(v.get("ProcessName") or v.get("name") or "")
+                    elif isinstance(v, str):
+                        pname = v
+                    if pname.lower() == exec_name.lower():
+                        exact_hit = p
+                        break
+                return exact_hit if exact_hit is not None else first_hit
+            if isinstance(payload, list):
+                for item in payload:
+                    if isinstance(item, int) and item > 0:
+                        return item
+                    if isinstance(item, dict):
+                        for key in ("pid", "Pid", "PID"):
+                            if key in item:
+                                try:
+                                    p = int(item[key])
+                                    if p > 0:
+                                        return p
+                                except (TypeError, ValueError):
+                                    pass
+        except json.JSONDecodeError:
+            pass
+
+    exact_match: int | None = None
+    first_match: int | None = None
+    exec_low = exec_name.lower()
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        try:
+            pid_val = int(parts[0])
+        except ValueError:
+            continue
+        if pid_val <= 0:
+            continue
+        if first_match is None:
+            first_match = pid_val
+        if len(parts) > 1 and parts[1].strip().lower() == exec_low:
+            exact_match = pid_val
+            break
+    return exact_match if exact_match is not None else first_match
+
+
+def sim_fault_logs(
+    udid: str,
+    executable: str,
+    last: str = "60s",
+    limit: int = 20,
+) -> list[str]:
+    """Fetch recent Simulator fault-level unified logs for an executable process."""
+    target_udid = (udid or "").strip()
+    target_exec = (executable or "").strip()
+    if not target_udid or not target_exec:
+        return []
+
+    safe_exec = target_exec.replace("\\", "\\\\").replace('"', '\\"')
+    predicate = f'process == "{safe_exec}" AND messageType == fault'
+    xcrun = find_executable("xcrun") or "xcrun"
+    cmd = [
+        xcrun,
+        "simctl",
+        "spawn",
+        target_udid,
+        "log",
+        "show",
+        "--last",
+        str(last),
+        "--style",
+        "compact",
+        "--predicate",
+        predicate,
+    ]
+    try:
+        proc = run_cmd(cmd, timeout=15.0)
+    except Exception:
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+
+    lines: list[str] = []
+    for raw in proc.stdout.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith("Filtering the log data using"):
+            continue
+        if ln.startswith("Skipping info and debug messages"):
+            continue
+        if ln.startswith("Timestamp") and "Process[" in ln:
+            continue
+        lines.append(ln)
+
+    if limit > 0:
+        return lines[-limit:]
+    return lines
 
 
 def reveal_developer_mode(udid: str) -> dict[str, Any]:

@@ -8,6 +8,7 @@ Automates the physical WDA launch sequence:
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -33,6 +34,10 @@ from .models import DeviceInfo
 
 DEFAULT_WDA_BUNDLE_ID = "com.facebook.WebDriverAgentRunner.xctrunner"
 DEFAULT_WDA_MJPEG_PORT = 9100
+WDA_PORT_MIN = 8100
+WDA_PORT_MAX = 8199
+WDA_MJPEG_PORT_MIN = 9100
+WDA_MJPEG_PORT_MAX = 9199
 
 
 def _parse_port_env(name: str) -> int | None:
@@ -76,6 +81,199 @@ def get_wda_mjpeg_url(udid: str) -> str:
     env_port = _parse_port_env("IAP_WDA_MJPEG_PORT")
     eff_port = env_port if env_port is not None else DEFAULT_WDA_MJPEG_PORT
     return f"http://127.0.0.1:{eff_port}/"
+
+
+def get_wda_url_for_udid(udid: str) -> str | None:
+    """Return the saved local WDA HTTP URL for `udid` when its state PID or port is active."""
+    if not udid:
+        return None
+    state = _load_state(udid)
+    raw_port = state.get("port")
+    if raw_port is None:
+        return None
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        return None
+    if port <= 0:
+        return None
+    if (
+        _pid_alive(state.get("forward_pid"))
+        or _pid_alive(state.get("xcuitest_pid"))
+        or _probe_tcp_port(port, timeout=0.25)
+    ):
+        return f"http://127.0.0.1:{port}"
+    return None
+
+
+def _state_dir_for_udid(udid: str) -> Path:
+    return _state_path(udid).parent
+
+
+def _deterministic_port_offset(udid: str) -> int:
+    """Return a deterministic offset in 1..99 derived from `udid`."""
+    digest = hashlib.sha256((udid or "default").encode("utf-8")).digest()
+    return (int.from_bytes(digest[:4], "big") % 99) + 1
+
+
+def _collect_other_wda_ports(udid: str) -> tuple[set[int], set[int]]:
+    """Scan saved WDA state files for ports held by OTHER devices."""
+    used_wda: set[int] = set()
+    used_mjpeg: set[int] = set()
+    state_dir = _state_dir_for_udid(udid)
+    if not state_dir.exists():
+        return used_wda, used_mjpeg
+
+    for path in state_dir.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        other_udid = str(data.get("udid") or "")
+        if other_udid == udid:
+            continue
+        raw_p = data.get("port")
+        raw_mp = data.get("mjpeg_port")
+        try:
+            p_int = int(raw_p) if raw_p is not None else None
+        except (TypeError, ValueError):
+            p_int = None
+        try:
+            mp_int = int(raw_mp) if raw_mp is not None else None
+        except (TypeError, ValueError):
+            mp_int = None
+
+        has_pids = any(data.get(k) is not None for k in ("forward_pid", "xcuitest_pid", "mjpeg_forward_pid"))
+        pid_live = (
+            _pid_alive(data.get("forward_pid"))
+            or _pid_alive(data.get("xcuitest_pid"))
+            or _pid_alive(data.get("mjpeg_forward_pid"))
+        )
+        port_live = bool(p_int and _probe_tcp_port(p_int, timeout=0.15))
+        # Treat active PIDs, listening ports, or fresh PID-less port reservations as held
+        if pid_live or port_live or not has_pids:
+            if p_int and p_int > 0:
+                used_wda.add(p_int)
+            if mp_int and mp_int > 0:
+                used_mjpeg.add(mp_int)
+    return used_wda, used_mjpeg
+
+
+def _allocate_wda_ports(
+    udid: str,
+    requested_port: int | str = 8100,
+    requested_mjpeg: int | None = None,
+) -> tuple[int, int]:
+    """Allocate non-colliding `(wda_port, mjpeg_port)` for `udid` and persist to state JSON.
+
+    Supports `requested_port="auto"` as well as automatic alternate-port allocation in
+    `8100..8199` / `9100..9199` (deterministically hashed from `udid`) when `8100` is
+    already held by a different `udid` or bound on localhost by another process.
+    """
+    is_auto = isinstance(requested_port, str) and requested_port.strip().lower() == "auto"
+    if not is_auto:
+        try:
+            req_int = int(requested_port)
+        except (TypeError, ValueError) as exc:
+            raise DeviceError(f"Invalid WDA port '{requested_port}'. Pass an integer port or 'auto'.") from exc
+    else:
+        req_int = WDA_PORT_MIN
+
+    own_state = _load_state(udid)
+    try:
+        own_port = int(own_state["port"]) if own_state.get("port") is not None else None
+    except (TypeError, ValueError):
+        own_port = None
+    try:
+        own_mjpeg = int(own_state["mjpeg_port"]) if own_state.get("mjpeg_port") is not None else None
+    except (TypeError, ValueError):
+        own_mjpeg = None
+
+    used_wda, used_mjpeg = _collect_other_wda_ports(udid)
+    start_offset = _deterministic_port_offset(udid)
+
+    def _pick_free_wda_port() -> int:
+        for i in range(99):
+            offset = ((start_offset - 1 + i) % 99) + 1
+            cand = WDA_PORT_MIN + offset
+            if cand in used_wda:
+                continue
+            if own_port == cand or not _probe_tcp_port(cand, timeout=0.15):
+                return cand
+        raise DeviceError(f"No free local WDA port available in {WDA_PORT_MIN}..{WDA_PORT_MAX} for {udid}.")
+
+    if not is_auto and req_int != WDA_PORT_MIN:
+        chosen_port = req_int
+    else:
+        if is_auto and own_port is not None and WDA_PORT_MIN <= own_port <= WDA_PORT_MAX and own_port not in used_wda:
+            chosen_port = own_port
+        elif WDA_PORT_MIN not in used_wda and (own_port == WDA_PORT_MIN or not _probe_tcp_port(WDA_PORT_MIN, timeout=0.15)):
+            chosen_port = WDA_PORT_MIN
+        else:
+            chosen_port = _pick_free_wda_port()
+
+    if requested_mjpeg is not None and int(requested_mjpeg) > 0:
+        chosen_mjpeg = int(requested_mjpeg)
+    else:
+        preferred_mjpeg = resolve_mjpeg_port(port=chosen_port, mjpeg_port=None)
+        if preferred_mjpeg not in used_mjpeg and (
+            own_mjpeg == preferred_mjpeg or not _probe_tcp_port(preferred_mjpeg, timeout=0.15)
+        ):
+            chosen_mjpeg = preferred_mjpeg
+        else:
+            chosen_mjpeg = preferred_mjpeg
+            for i in range(99):
+                offset = ((start_offset - 1 + i) % 99) + 1
+                cand_mp = WDA_MJPEG_PORT_MIN + offset
+                if cand_mp in used_mjpeg:
+                    continue
+                if own_mjpeg == cand_mp or not _probe_tcp_port(cand_mp, timeout=0.15):
+                    chosen_mjpeg = cand_mp
+                    break
+
+    merged_state = dict(own_state)
+    merged_state["udid"] = udid
+    merged_state["port"] = chosen_port
+    merged_state["mjpeg_port"] = chosen_mjpeg
+    _save_state(udid, merged_state)
+    return chosen_port, chosen_mjpeg
+
+
+def list_wda_port_mappings() -> list[dict[str, Any]]:
+    """Summarize active/saved WDA port assignments from `<tempdir>/ios-autopilot-wda/*.json`."""
+    state_dir = Path(tempfile.gettempdir()) / "ios-autopilot-wda"
+    if not state_dir.exists():
+        return []
+    mappings: list[dict[str, Any]] = []
+    for path in sorted(state_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not data.get("port"):
+            continue
+        try:
+            port = int(data["port"])
+        except (TypeError, ValueError):
+            continue
+        mjpeg_port = data.get("mjpeg_port")
+        fwd_alive = _pid_alive(data.get("forward_pid"))
+        xc_alive = _pid_alive(data.get("xcuitest_pid"))
+        port_open = _probe_tcp_port(port, timeout=0.15)
+        mappings.append(
+            {
+                "udid": str(data.get("udid") or path.stem),
+                "port": port,
+                "mjpeg_port": int(mjpeg_port) if mjpeg_port is not None else None,
+                "url": f"http://127.0.0.1:{port}",
+                "forward_alive": fwd_alive,
+                "xcuitest_alive": xc_alive,
+                "active": bool(fwd_alive or xc_alive or port_open),
+            }
+        )
+    return mappings
 
 
 def _state_path(udid: str) -> Path:
@@ -309,7 +507,7 @@ def wda_stop(device: DeviceInfo, port: int = 8100) -> dict[str, Any]:
 def wda_start(
     device: DeviceInfo,
     bundle_id: str | None = None,
-    port: int = 8100,
+    port: int | str = 8100,
     timeout: float = 25.0,
     skip_stop: bool = False,
     mjpeg_port: int | None = None,
@@ -325,9 +523,13 @@ def wda_start(
             "Install with `pip install 'ios-autopilot[device]'` or `uv tool install pymobiledevice3`."
         )
 
-    eff_mjpeg_port = resolve_mjpeg_port(port=port, mjpeg_port=mjpeg_port)
+    eff_port, eff_mjpeg_port = _allocate_wda_ports(
+        device.udid,
+        requested_port=port,
+        requested_mjpeg=mjpeg_port,
+    )
 
-    if not skip_stop and _probe_wda_http(port):
+    if not skip_stop and _probe_wda_http(eff_port):
         state = _load_state(device.udid)
         mjpeg_pid = state.get("mjpeg_forward_pid")
         mjpeg_ok = (
@@ -335,7 +537,7 @@ def wda_start(
         ) or _probe_tcp_port(eff_mjpeg_port)
         spawned_mjpeg_proc: Any = None
         if not mjpeg_ok:
-            log_dir = Path(tempfile.gettempdir()) / "ios-autopilot-wda"
+            log_dir = _state_dir_for_udid(device.udid)
             log_dir.mkdir(parents=True, exist_ok=True)
             safe = re.sub(r"[^A-Za-z0-9._-]", "_", device.udid)
             mjpeg_fwd_log_path = log_dir / f"{safe}-mjpeg-forward.log"
@@ -351,7 +553,7 @@ def wda_start(
                         close_fds=True,
                     )
                 state.setdefault("udid", device.udid)
-                state.setdefault("port", port)
+                state["port"] = eff_port
                 state["mjpeg_port"] = eff_mjpeg_port
                 state["mjpeg_forward_pid"] = spawned_mjpeg_proc.pid
                 state["mjpeg_forward_log"] = str(mjpeg_fwd_log_path)
@@ -359,7 +561,7 @@ def wda_start(
             except Exception:
                 spawned_mjpeg_proc = None
 
-        st = wda_status(device, port=port, mjpeg_port=eff_mjpeg_port)
+        st = wda_status(device, port=eff_port, mjpeg_port=eff_mjpeg_port)
         if spawned_mjpeg_proc is not None and not st.get("mjpeg_forward_alive"):
             st["mjpeg_forward_pid"] = spawned_mjpeg_proc.pid
             st["mjpeg_forward_alive"] = spawned_mjpeg_proc.poll() is None
@@ -369,12 +571,12 @@ def wda_start(
 
     # Clean any stale managed processes or leftover WebDriverAgentRunner-Runner on device
     if not skip_stop:
-        wda_stop(device, port=port)
+        wda_stop(device, port=eff_port)
 
     resolved_bundle = bundle_id or discover_wda_bundle_id(device)
     t0 = time.perf_counter()
 
-    log_dir = Path(tempfile.gettempdir()) / "ios-autopilot-wda"
+    log_dir = _state_dir_for_udid(device.udid)
     log_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", device.udid)
     xc_log_path = log_dir / f"{safe}-xcuitest.log"
@@ -382,7 +584,7 @@ def wda_start(
     mjpeg_fwd_log_path = log_dir / f"{safe}-mjpeg-forward.log"
 
     xc_cmd = [*pmd3, "developer", "dvt", "xcuitest", *pmd3_tunnel_args(device.udid), resolved_bundle]
-    fwd_cmd = [*pmd3, "usbmux", "forward", "--udid", device.udid, str(port), "8100"]
+    fwd_cmd = [*pmd3, "usbmux", "forward", "--udid", device.udid, str(eff_port), "8100"]
     mjpeg_fwd_cmd = [*pmd3, "usbmux", "forward", "--udid", device.udid, str(eff_mjpeg_port), "9100"]
 
     mjpeg_fwd_proc: Any = None
@@ -427,7 +629,7 @@ def wda_start(
         {
             "udid": device.udid,
             "bundle_id": resolved_bundle,
-            "port": port,
+            "port": eff_port,
             "mjpeg_port": eff_mjpeg_port,
             "xcuitest_pid": xc_proc.pid,
             "forward_pid": fwd_proc.pid,
@@ -441,13 +643,13 @@ def wda_start(
 
     deadline = time.perf_counter() + max(3.0, timeout)
     while time.perf_counter() < deadline:
-        if _probe_wda_http(port, timeout=1.0):
+        if _probe_wda_http(eff_port, timeout=1.0):
             daemon_cache_invalidated = notify_daemon_invalidate(device.udid)
             mjpeg_alive = bool(mjpeg_fwd_proc is not None and mjpeg_fwd_proc.poll() is None)
             return {
                 "ok": True,
                 "udid": device.udid,
-                "port": port,
+                "port": eff_port,
                 "bundle_id": resolved_bundle,
                 "xcuitest_pid": xc_proc.pid,
                 "forward_pid": fwd_proc.pid,
@@ -461,22 +663,22 @@ def wda_start(
             }
         if xc_proc.poll() is not None:
             tail = xc_log_path.read_text(encoding="utf-8", errors="replace")[-800:].strip()
-            wda_stop(device, port=port)
+            wda_stop(device, port=eff_port)
             raise DeviceError(
                 f"WDA runner '{resolved_bundle}' exited prematurely (code {xc_proc.returncode}).\n{tail}"
             )
         if fwd_proc.poll() is not None:
             tail = fwd_log_path.read_text(encoding="utf-8", errors="replace")[-800:].strip()
-            wda_stop(device, port=port)
+            wda_stop(device, port=eff_port)
             raise DeviceError(
-                f"WDA port forwarder (`usbmux forward {port} 8100`) exited prematurely (code {fwd_proc.returncode}).\n{tail}"
+                f"WDA port forwarder (`usbmux forward {eff_port} 8100`) exited prematurely (code {fwd_proc.returncode}).\n{tail}"
             )
         time.sleep(0.4)
 
     tail = xc_log_path.read_text(encoding="utf-8", errors="replace")[-600:].strip()
-    wda_stop(device, port=port)
+    wda_stop(device, port=eff_port)
     raise DeviceError(
-        f"Timed out after {timeout:.0f}s waiting for WDA at http://127.0.0.1:{port}/status. "
+        f"Timed out after {timeout:.0f}s waiting for WDA at http://127.0.0.1:{eff_port}/status. "
         f"Verify '{resolved_bundle}' is installed and trusted on the iPhone.\n{tail}"
     )
 
@@ -484,11 +686,12 @@ def wda_start(
 def wda_restart(
     device: DeviceInfo,
     bundle_id: str | None = None,
-    port: int = 8100,
+    port: int | str = 8100,
     timeout: float = 25.0,
     mjpeg_port: int | None = None,
 ) -> dict[str, Any]:
-    stop_res = wda_stop(device, port=port)
+    stop_port = int(port) if isinstance(port, int) or (isinstance(port, str) and port.isdigit()) else 8100
+    stop_res = wda_stop(device, port=stop_port)
     start_kwargs: dict[str, Any] = {
         "bundle_id": bundle_id,
         "port": port,

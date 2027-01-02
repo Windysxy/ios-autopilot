@@ -100,6 +100,7 @@ class IOSBackend(ABC):
 # ---------------------------------------------------------------------------
 
 _CACHE_LOCK = threading.Lock()
+_CACHE_GENERATION = 0
 _BACKEND_CACHE: dict[tuple[str, str, str], IOSBackend] = {}
 
 
@@ -108,16 +109,30 @@ def cached_backend_keys() -> list[str]:
         return [f"{udid}:{name}" for (udid, name, _url) in _BACKEND_CACHE.keys()]
 
 
-def invalidate_backend(udid: str | None = None) -> None:
+def pop_cached_backends(udid: str | None = None) -> list[IOSBackend]:
+    """Remove matching backends from the warm cache without closing them yet.
+
+    Callers may close returned backends immediately when idle, or defer closing
+    until an in-flight daemon execution finishes holding `exec_lock`.
+    """
+    global _CACHE_GENERATION
+    popped: list[IOSBackend] = []
     with _CACHE_LOCK:
+        _CACHE_GENERATION += 1
         keys = [k for k in _BACKEND_CACHE if udid is None or k[0] == udid]
         for k in keys:
             be = _BACKEND_CACHE.pop(k, None)
             if be is not None:
-                try:
-                    be.close()
-                except Exception:
-                    pass
+                popped.append(be)
+    return popped
+
+
+def invalidate_backend(udid: str | None = None) -> None:
+    for be in pop_cached_backends(udid):
+        try:
+            be.close()
+        except Exception:
+            pass
 
 
 def close_all_backends() -> None:
@@ -210,8 +225,23 @@ def get_backend(
         cached = _BACKEND_CACHE.get(key)
         if cached is not None:
             return cached
+        gen = _CACHE_GENERATION
 
     be = select_backend(device, preference=pref, wda_url=url)
+    to_close: IOSBackend | None = None
     with _CACHE_LOCK:
-        _BACKEND_CACHE[key] = be
+        if _CACHE_GENERATION == gen:
+            existing = _BACKEND_CACHE.get(key)
+            if existing is not None:
+                to_close = be
+                be = existing
+            else:
+                _BACKEND_CACHE[key] = be
+        # If _CACHE_GENERATION changed while select_backend() was running, a concurrent
+        # pop_cached_backends()/invalidate_backend() occurred; do not clobber it.
+    if to_close is not None:
+        try:
+            to_close.close()
+        except Exception:
+            pass
     return be

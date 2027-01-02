@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ from .actions import (
     action_key,
     action_observe,
     action_open,
+    action_record_start,
+    action_record_stop,
     action_scroll_to,
     action_snap,
     action_state,
@@ -29,18 +32,24 @@ from .actions import (
     action_terminate,
     action_tree,
     action_type,
+    action_verify,
     action_wait,
+    check_bridge_policy,
+    check_terminate_policy,
+    format_record_stop_text,
 )
 from .backends import BackendError
 from .batch import parse_batch_steps, run_batch
 from .bridge import BridgeClient, BridgeError
 from .daemon import (
     DEFAULT_IDLE_TIMEOUT,
+    current_session,
     daemon_status,
     daemon_stream_start,
     daemon_stream_status,
     daemon_stream_stop,
     restart_daemon,
+    set_current_session,
     start_daemon,
     stop_daemon,
 )
@@ -58,10 +67,31 @@ from .device import (
 )
 from .device_lock import DeviceLockTimeoutError
 from .diagnostics import run_doctor
+from .entrypoint import is_valid_session_name
 from .stream import get_record_manager
 from .vision import SNAP_PRESETS, resolve_snap_options
 from .visual_ops import analyze_video_file
 from .wda_manager import wda_restart, wda_start, wda_status, wda_stop
+
+
+_CMD_OUTCOME_LOCAL = threading.local()
+
+
+def set_last_cmd_outcome(res: dict[str, Any] | None) -> None:
+    """Store the structured outcome dict on the current thread (used by `batch.py` in text mode)."""
+    _CMD_OUTCOME_LOCAL.outcome = dict(res) if isinstance(res, dict) else None
+
+
+def clear_last_cmd_outcome() -> None:
+    """Clear any stored structured outcome dict on the current thread."""
+    _CMD_OUTCOME_LOCAL.outcome = None
+
+
+def pop_last_cmd_outcome() -> dict[str, Any] | None:
+    """Pop and return the last structured outcome dict stored on the current thread."""
+    val = getattr(_CMD_OUTCOME_LOCAL, "outcome", None)
+    _CMD_OUTCOME_LOCAL.outcome = None
+    return val if isinstance(val, dict) else None
 
 
 def _emit(ctx: click.Context, data: Any, text: str | None = None) -> None:
@@ -82,10 +112,11 @@ def _fail(
 ) -> None:
     err_code = code if code is not None else (getattr(msg, "code", None) if isinstance(msg, Exception) else None)
     text = str(msg)
+    payload: dict[str, Any] = {"ok": False, "error": text}
+    if err_code:
+        payload["error_code"] = err_code
+    set_last_cmd_outcome(payload)
     if ctx.obj and ctx.obj.get("json_output"):
-        payload: dict[str, Any] = {"ok": False, "error": text}
-        if err_code:
-            payload["error_code"] = err_code
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         prefix = f"Error [{err_code}]" if err_code else "Error"
@@ -93,8 +124,65 @@ def _fail(
     raise click.exceptions.Exit(exit_code)
 
 
+def _handle_blocked_or_failed(ctx: click.Context, res: dict[str, Any]) -> None:
+    """Handle blocked or failed action results uniformly without KeyError or silent exit 0."""
+    if not isinstance(res, dict):
+        return
+    if not (res.get("blocked") or not res.get("ok", True)):
+        return
+    set_last_cmd_outcome(res)
+    if ctx.obj and ctx.obj.get("json_output"):
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx.exit(1)
+    code = res.get("error_code") or ("guard_blocked" if res.get("blocked") else "action_failed")
+    detail = res.get("error") or res.get("reason") or ("Action blocked." if res.get("blocked") else "Action failed.")
+    msg = f"Blocked [{code}]: {detail}"
+    if res.get("on_change_path"):
+        msg += f" (saved: {res['on_change_path']})"
+    if res.get("hint"):
+        msg += f"\nHint: {res['hint']}"
+    click.echo(msg)
+    ctx.exit(1)
+
+
+def _explicit_space_flag() -> bool:
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return False
+    return ctx.get_parameter_source("space") == click.core.ParameterSource.COMMANDLINE
+
+
 def _device(ctx: click.Context):
     return resolve_device(ctx.obj.get("udid"))
+
+
+def _bridge_client(ctx: click.Context) -> BridgeClient:
+    """Build a `BridgeClient` wired with resolved `udid`/`device_kind` for physical USB auto-forward."""
+    udid: str | None = None
+    device_kind: str | None = None
+    try:
+        dev = _device(ctx)
+        udid = dev.udid
+        device_kind = dev.kind
+    except DeviceError:
+        pass
+    return BridgeClient(port=ctx.obj["bridge_port"], udid=udid, device_kind=device_kind)
+
+
+def _parse_wda_port(port: str) -> int | str:
+    raw = (port or "8100").strip()
+    if raw.lower() == "auto":
+        return "auto"
+    try:
+        val = int(raw)
+        if val <= 0:
+            raise ValueError("port must be positive")
+        return val
+    except ValueError as exc:
+        raise click.BadParameter(
+            f"Invalid --port '{port}': pass a positive integer port or 'auto'.",
+            param_hint="'--port'",
+        ) from exc
 
 
 def _validate_env_object(parsed: Any, flag_name: str) -> dict[str, str]:
@@ -283,6 +371,13 @@ class _AliasedGroup(_HintedGroup):
 @click.option("--timeout-scale", type=float, default=None, help="Custom timeout multiplier.")
 @click.option("--json", "json_output", is_flag=True, help="Emit structured JSON output.")
 @click.option("--no-daemon", is_flag=True, help="Bypass local `iap daemon` even if running.")
+@click.option(
+    "-S",
+    "--session",
+    default=None,
+    envvar="IAP_SESSION",
+    help="Optional session namespace isolating daemon socket, cache, ref meta, and recordings.",
+)
 @click.pass_context
 def cli(
     ctx: click.Context,
@@ -294,8 +389,26 @@ def cli(
     timeout_scale: float | None,
     json_output: bool,
     no_daemon: bool,
+    session: str | None,
 ) -> None:
     """iOS Autopilot (`iap`): fast, semantic-first iOS automation for AI agents."""
+    set_last_cmd_outcome(None)
+    eff_session = ""
+    if session is not None:
+        eff_session = session.strip()
+        src = ctx.get_parameter_source("session")
+        if not eff_session and src == click.core.ParameterSource.COMMANDLINE:
+            raise click.BadParameter(
+                "Session name cannot be empty (must be 1-32 chars matching [A-Za-z0-9._-]).",
+                param_hint="'-S' / '--session'",
+            )
+        if eff_session and not is_valid_session_name(eff_session):
+            raise click.BadParameter(
+                f"Invalid session name {eff_session!r}: must be 1-32 chars matching [A-Za-z0-9._-].",
+                param_hint="'-S' / '--session'",
+            )
+    set_current_session(eff_session)
+
     scale = timeout_scale
     if scale is None:
         env_scale = os.environ.get("IAP_TIMEOUT_SCALE")
@@ -317,6 +430,7 @@ def cli(
         "timeout_scale": scale,
         "json_output": json_output,
         "no_daemon": no_daemon,
+        "session": eff_session or None,
     }
 
 
@@ -609,10 +723,31 @@ def cmd_observe(
         lines.append(res["tree"]["text"])
         if res.get("screenshot"):
             sc = res["screenshot"]
-            lines.append(
-                f"\n# Attached Screenshot ({'SoM' if sc.get('som') else 'JPEG'}): "
-                f"{sc['path']} ({sc['width']}x{sc['height']}, {sc['bytes']} bytes)"
-            )
+            ss = sc.get("screen_size")
+            if not (isinstance(ss, (list, tuple)) and len(ss) == 2 and ss[0] and ss[1]):
+                tw = (res.get("tree") or {}).get("screen_width")
+                th = (res.get("tree") or {}).get("screen_height")
+                if tw and th:
+                    ss = [tw, th]
+            if (
+                isinstance(ss, (list, tuple))
+                and len(ss) == 2
+                and ss[0]
+                and ss[1]
+                and sc.get("width")
+                and sc.get("height")
+            ):
+                lines.append(
+                    f"\n# Attached Screenshot ({'SoM' if sc.get('som') else 'JPEG'}): "
+                    f"{sc['path']} ({sc['width']}x{sc['height']} capture px; "
+                    f"device={int(ss[0])}x{int(ss[1])} pt — use --space capture for image pixel coords) "
+                    f"[{sc['bytes']} bytes]"
+                )
+            else:
+                lines.append(
+                    f"\n# Attached Screenshot ({'SoM' if sc.get('som') else 'JPEG'}): "
+                    f"{sc['path']} ({sc['width']}x{sc['height']}, {sc['bytes']} bytes)"
+                )
         _emit(ctx, res, "\n".join(lines))
     except (DeviceError, BackendError, ValueError) as exc:
         _fail(ctx, exc, code=getattr(exc, "code", None))
@@ -639,6 +774,13 @@ def cmd_observe(
 @click.option("--guard-threshold", type=float, default=8.0, help="Local ROI MAD threshold above which guarded tap aborts (default: 8.0).")
 @click.option("--on-change-out", default=None, help="Save the fresh verification frame to this JPEG path when TOCTOU guard blocks.")
 @click.option("--guard-app", "--guard-pkg", "guard_app", default=None, help="Optional expected foreground bundle ID verified before tap.")
+@click.option("--state", default=None, help="Optimistic state lock token (`st_...` from `tree`/`observe`) verified before tap.")
+@click.option(
+    "--space",
+    type=click.Choice(["points", "capture", "pixels"], case_sensitive=False),
+    default="points",
+    help="Coordinate space for --xy: points (default), capture (compressed screenshot px), or pixels (native px).",
+)
 @click.option("--lock-timeout", type=float, default=None, help="Per-device write lock timeout in seconds (overrides IAP_LOCK_TIMEOUT).")
 @click.pass_context
 def cmd_click(
@@ -663,10 +805,13 @@ def cmd_click(
     guard_threshold: float,
     on_change_out: str | None,
     guard_app: str | None,
+    state: str | None,
+    space: str,
     lock_timeout: float | None,
 ) -> None:
     """Tap a UI element by cached index, semantic label/id, or logical coordinates."""
     try:
+        explicit_space = _explicit_space_flag()
         click_kwargs: dict[str, Any] = {
             "backend_pref": ctx.obj["backend"],
             "wda_url": ctx.obj["wda_url"],
@@ -682,6 +827,9 @@ def cmd_click(
             "wait_timeout": wait_timeout,
             "timeout_scale": ctx.obj["timeout_scale"],
         }
+        if explicit_space or space.lower() != "points":
+            click_kwargs["space"] = space.lower()
+            click_kwargs["explicit_space"] = explicit_space
         if wait_stable:
             click_kwargs["wait_stable"] = True
             click_kwargs["roi"] = roi
@@ -694,18 +842,15 @@ def cmd_click(
             click_kwargs["guard_threshold"] = guard_threshold
             click_kwargs["on_change_out"] = on_change_out
             click_kwargs["guard_app"] = guard_app
+        if state is not None:
+            click_kwargs["state"] = state
+            if on_change_out is not None:
+                click_kwargs["on_change_out"] = on_change_out
         if lock_timeout is not None:
             click_kwargs["lock_timeout"] = lock_timeout
 
         res = action_click(_device(ctx), **click_kwargs)
-
-        if res.get("blocked"):
-            code = res.get("error_code", "guard_blocked")
-            msg = f"Blocked [{code}]: {res.get('error', 'Click aborted by TOCTOU guard.')}"
-            if res.get("on_change_path"):
-                msg += f" (saved: {res['on_change_path']})"
-            _emit(ctx, res, msg)
-            raise click.exceptions.Exit(1)
+        _handle_blocked_or_failed(ctx, res)
 
         tgt = res.get("target") or {}
         if res.get("from_cache_index") is not None:
@@ -722,6 +867,8 @@ def cmd_click(
             extras.append("quiescence_bypass")
         if res.get("top_window_fallback"):
             extras.append("top_window_fallback")
+        if isinstance(res.get("state_check"), dict) and res["state_check"].get("passed"):
+            extras.append(f"state={res['state_check'].get('tier', 'ok')}")
         if isinstance(res.get("guard"), dict) and res["guard"].get("passed"):
             g = res["guard"]
             if "roi_mad" in g:
@@ -737,6 +884,8 @@ def cmd_click(
         msg = f"Clicked {desc} @({res['x']},{res['y']}) [{', '.join(extras)}]"
         if res.get("screenshot"):
             msg += f"\nScreenshot: {res['screenshot']}"
+        if res.get("coord_space_warning"):
+            msg += f"\nWarning: {res['coord_space_warning']}"
         if res.get("warning"):
             msg += f"\nWarning: {res['warning']}"
         _emit(ctx, res, msg)
@@ -749,8 +898,21 @@ def cmd_click(
 @click.option("--index", type=int, default=None, help="Focus cached element [N] before typing.")
 @click.option("--label", "--text", "label", default=None, help="Focus element matching label before typing.")
 @click.option("--id", "identifier", default=None, help="Focus element matching accessibilityIdentifier before typing.")
+@click.option("--xy", default=None, help="Tap coordinates 'X,Y' to focus before typing.")
+@click.option("--enter", is_flag=True, help="Press Enter/Return key after typing.")
 @click.option("--clear", is_flag=True, help="Clear existing text before typing.")
 @click.option("--no-verify", is_flag=True, help="Skip post-paste verification for non-ASCII Simulator input.")
+@click.option(
+    "--space",
+    type=click.Choice(["points", "capture", "pixels"], case_sensitive=False),
+    default="points",
+    help="Coordinate space for --xy: points (default), capture (compressed screenshot px), or pixels (native px).",
+)
+@click.option("--guard-ref", default=None, help="TOCTOU guard reference (`frame_id` or image path) checked before focusing/typing.")
+@click.option("--guard-app", "--guard-pkg", "guard_app", default=None, help="Expected foreground bundle ID verified before focusing/typing.")
+@click.option("--guard-threshold", type=float, default=8.0, help="Local ROI MAD threshold above which guarded focus aborts (default: 8.0).")
+@click.option("--on-change-out", default=None, help="Save fresh verification frame to this JPEG path when TOCTOU guard blocks.")
+@click.option("--state", default=None, help="Optimistic state lock token (`st_...` from `tree`/`observe`) verified before focusing/typing.")
 @click.option("--lock-timeout", type=float, default=None, help="Per-device write lock timeout in seconds (overrides IAP_LOCK_TIMEOUT).")
 @click.pass_context
 def cmd_type(
@@ -759,12 +921,21 @@ def cmd_type(
     index: int | None,
     label: str | None,
     identifier: str | None,
+    xy: str | None,
+    enter: bool,
     clear: bool,
     no_verify: bool,
+    space: str,
+    guard_ref: str | None,
+    guard_app: str | None,
+    guard_threshold: float,
+    on_change_out: str | None,
+    state: str | None,
     lock_timeout: float | None,
 ) -> None:
     """Type ASCII or Unicode/Chinese text into a text field."""
     try:
+        explicit_space = _explicit_space_flag()
         type_kwargs: dict[str, Any] = {
             "content": content,
             "backend_pref": ctx.obj["backend"],
@@ -775,16 +946,36 @@ def cmd_type(
             "clear": clear,
             "verify": not no_verify,
         }
+        if xy is not None:
+            type_kwargs["xy"] = xy
+        if enter:
+            type_kwargs["enter"] = True
+        if explicit_space or space.lower() != "points":
+            type_kwargs["space"] = space.lower()
+            type_kwargs["explicit_space"] = explicit_space
+        if guard_ref is not None or guard_app is not None:
+            type_kwargs["guard_ref"] = guard_ref
+            type_kwargs["guard_app"] = guard_app
+            type_kwargs["guard_threshold"] = guard_threshold
+            type_kwargs["on_change_out"] = on_change_out
+        if state is not None:
+            type_kwargs["state"] = state
+            if on_change_out is not None:
+                type_kwargs["on_change_out"] = on_change_out
         if lock_timeout is not None:
             type_kwargs["lock_timeout"] = lock_timeout
         res = action_type(_device(ctx), **type_kwargs)
+        _handle_blocked_or_failed(ctx, res)
         method = f", {res['method']}" if res.get("method") else ""
         ver = ""
         if res.get("verified") is True:
             ver = ", verified"
         elif res.get("verified") is False:
             ver = ", UNVERIFIED"
-        msg = f"Typed {len(content)} chars [{res['backend']}{method}{ver}, {res['elapsed_ms']}ms]"
+        enter_tag = ", +enter" if res.get("enter") else ""
+        msg = f"Typed {len(content)} chars [{res['backend']}{method}{ver}{enter_tag}, {res['elapsed_ms']}ms]"
+        if res.get("coord_space_warning"):
+            msg += f"\nWarning: {res['coord_space_warning']}"
         if res.get("warning"):
             msg += f"\nWarning: {res['warning']}"
         _emit(ctx, res, msg)
@@ -794,14 +985,21 @@ def cmd_type(
 
 @cli.command("swipe")
 @click.argument("direction", required=False, default=None)
-@click.option("--from", "from_xy", default=None, help="Start point 'X,Y' in logical points.")
-@click.option("--to", "to_xy", default=None, help="End point 'X,Y' in logical points.")
+@click.option("--from", "from_xy", default=None, help="Start point 'X,Y' in logical points (or --space units).")
+@click.option("--to", "to_xy", default=None, help="End point 'X,Y' in logical points (or --space units).")
 @click.option("--duration-ms", "--duration", "duration_ms", type=int, default=350, help="Swipe duration in milliseconds.")
+@click.option(
+    "--space",
+    type=click.Choice(["points", "capture", "pixels"], case_sensitive=False),
+    default="points",
+    help="Coordinate space for --from / --to: points (default), capture (compressed screenshot px), or pixels (native px).",
+)
 @click.option("--wait-stable", is_flag=True, help="Wait after swipe until consecutive frames stabilize below --mad-threshold.")
 @click.option("--roi", default=None, help="Optional ROI 'x,y,w,h' (normalized [0..1] or logical pts) for --wait-stable.")
 @click.option("--max-ms", type=int, default=850, help="Maximum wait time in milliseconds for --wait-stable (default: 850).")
 @click.option("--mad-threshold", type=float, default=1.5, help="MAD convergence threshold for --wait-stable (default: 1.5).")
 @click.option("-o", "--out", "--output", "out_path", default=None, help="Save the converged final frame from --wait-stable to this JPEG path.")
+@click.option("--state", default=None, help="Optimistic state lock token (`st_...` from `tree`/`observe`) verified before swipe.")
 @click.option("--lock-timeout", type=float, default=None, help="Per-device write lock timeout in seconds (overrides IAP_LOCK_TIMEOUT).")
 @click.pass_context
 def cmd_swipe(
@@ -810,15 +1008,18 @@ def cmd_swipe(
     from_xy: str | None,
     to_xy: str | None,
     duration_ms: int,
+    space: str,
     wait_stable: bool,
     roi: str | None,
     max_ms: int,
     mad_threshold: float,
     out_path: str | None,
+    state: str | None,
     lock_timeout: float | None,
 ) -> None:
     """Swipe up/down/left/right or between two logical points."""
     try:
+        explicit_space = _explicit_space_flag()
         swipe_kwargs: dict[str, Any] = {
             "backend_pref": ctx.obj["backend"],
             "wda_url": ctx.obj["wda_url"],
@@ -827,15 +1028,21 @@ def cmd_swipe(
             "to_xy": to_xy,
             "duration_ms": duration_ms,
         }
+        if explicit_space or space.lower() != "points":
+            swipe_kwargs["space"] = space.lower()
+            swipe_kwargs["explicit_space"] = explicit_space
         if wait_stable:
             swipe_kwargs["wait_stable"] = True
             swipe_kwargs["roi"] = roi
             swipe_kwargs["max_ms"] = max_ms
             swipe_kwargs["mad_threshold"] = mad_threshold
             swipe_kwargs["out_path"] = out_path
+        if state is not None:
+            swipe_kwargs["state"] = state
         if lock_timeout is not None:
             swipe_kwargs["lock_timeout"] = lock_timeout
         res = action_swipe(_device(ctx), **swipe_kwargs)
+        _handle_blocked_or_failed(ctx, res)
         extra = ""
         if isinstance(res.get("wait_stable"), dict):
             ws = res["wait_stable"]
@@ -879,7 +1086,9 @@ def cmd_scroll_to(
         if lock_timeout is not None:
             scroll_kwargs["lock_timeout"] = lock_timeout
         res = action_scroll_to(_device(ctx), **scroll_kwargs)
-        if res["found"]:
+        if res.get("blocked") or (not res.get("ok", True) and "found" not in res):
+            _handle_blocked_or_failed(ctx, res)
+        if res.get("found"):
             el = res["element"]
             msg = f"Found '{el['label'] or el['identifier']}' after {res['swipes']} swipes"
             if click_found:
@@ -909,6 +1118,7 @@ def cmd_key(ctx: click.Context, key_name: str, lock_timeout: float | None) -> No
         if lock_timeout is not None:
             key_kwargs["lock_timeout"] = lock_timeout
         res = action_key(_device(ctx), **key_kwargs)
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Pressed '{res['key']}' [{res['backend']}, {res['elapsed_ms']}ms]")
     except (DeviceError, BackendError, DeviceLockTimeoutError) as exc:
         _fail(ctx, exc, code=getattr(exc, "code", None))
@@ -979,6 +1189,7 @@ def cmd_open(
         if lock_timeout is not None:
             open_kwargs["lock_timeout"] = lock_timeout
         res = action_open(_device(ctx), target=target, **open_kwargs)
+        _handle_blocked_or_failed(ctx, res)
 
         tags = [t for t in (res.get("backend"), f"via={res['via']}" if res.get("via") else None) if t]
         if res.get("restarted"):
@@ -1014,6 +1225,7 @@ def cmd_terminate(ctx: click.Context, bundle_id: str, lock_timeout: float | None
         if lock_timeout is not None:
             term_kwargs["lock_timeout"] = lock_timeout
         res = action_terminate(_device(ctx), **term_kwargs)
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Terminated {bundle_id} [{res.get('backend') or res.get('via', '')}]")
     except (DeviceError, BackendError, DeviceLockTimeoutError) as exc:
         _fail(ctx, exc, code=getattr(exc, "code", None))
@@ -1170,7 +1382,22 @@ def cmd_snap(
         if res.get("frame_id"):
             via_parts.append(f"frame_id={res['frame_id']}")
         via = f", {', '.join(via_parts)}" if via_parts else ""
-        msg = f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}{via}, {res['elapsed_ms']}ms)"
+        ss = res.get("screen_size")
+        if (
+            isinstance(ss, (list, tuple))
+            and len(ss) == 2
+            and ss[0]
+            and ss[1]
+            and res.get("width")
+            and res.get("height")
+        ):
+            space_hint = (
+                f" ({res['width']}x{res['height']} capture px; "
+                f"device={int(ss[0])}x{int(ss[1])} pt — use --space capture for image pixel coords)"
+            )
+            msg = f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}{via}, {res['elapsed_ms']}ms){space_hint}"
+        else:
+            msg = f"{res['path']} ({res['width']}x{res['height']}, {res['bytes']} bytes{extra}{via}, {res['elapsed_ms']}ms)"
         if res.get("warning"):
             msg += f"\nWarning: {res['warning']}"
         _emit(ctx, res, msg)
@@ -1203,6 +1430,73 @@ def cmd_state(ctx: click.Context) -> None:
         lines.append(f"Bridge : {'reachable' if br.get('reachable') else 'not running'} (127.0.0.1:{br.get('port')})")
         _emit(ctx, res, "\n".join(lines))
     except (DeviceError, BackendError) as exc:
+        _fail(ctx, exc, code=getattr(exc, "code", None))
+
+
+@cli.command("verify")
+@click.option("--bundle-id", required=True, help="Target app bundle ID to verify.")
+@click.option("--since-state", default=None, help="Optional state token (`st_...`) from earlier `tree`/`observe` as crash/PID baseline.")
+@click.option("--label", "--text", "label", default=None, help="Optional UI element label/text that must be present.")
+@click.option("--id", "identifier", default=None, help="Optional UI element accessibilityIdentifier that must be present.")
+@click.pass_context
+def cmd_verify(
+    ctx: click.Context,
+    bundle_id: str,
+    since_state: str | None,
+    label: str | None,
+    identifier: str | None,
+) -> None:
+    """Run four-dimensional Evidence Gate verification (UI, Process/Crash, Visual, Verdict)."""
+    try:
+        res = action_verify(
+            _device(ctx),
+            bundle_id=bundle_id,
+            since_state=since_state,
+            label=label,
+            identifier=identifier,
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+        )
+        set_last_cmd_outcome(res)
+        ui = res.get("ui_verified") or {}
+        proc = res.get("process_health") or {}
+        vis = res.get("visual_health") or {}
+        verdict_tag = "PASS" if res.get("ok") else "FAIL"
+        lines = [
+            f"VERDICT: {verdict_tag} ({res['bundle_id']}, {res.get('elapsed_ms', 0)}ms)",
+            (
+                f"UI     : {'OK' if ui.get('ok') else 'FAIL'} "
+                f"(fg={ui.get('fg_bundle_id')}, elements={ui.get('element_count', 0)}"
+                + (
+                    f", found={ui.get('element_found')}"
+                    if "element_found" in ui
+                    else ""
+                )
+                + ")"
+            ),
+            (
+                f"Process: {'OK' if proc.get('ok') else 'FAIL'} "
+                f"(exec={proc.get('executable')}, pid={proc.get('init_pid')}->{proc.get('final_pid')}, "
+                f"cold_started={proc.get('cold_started')}, pid_restarted={proc.get('pid_restarted')}, "
+                f"new_crashes={proc.get('new_crash_count', 0)})"
+            ),
+            (
+                f"Visual : {'OK' if vis.get('ok') else 'FAIL'} "
+                f"(has_analysis={vis.get('has_analysis')}, black={vis.get('black_frame_count', 0)}, "
+                f"white={vis.get('white_frame_count', 0)}, flashes={vis.get('flash_count', 0)})"
+            ),
+        ]
+        reasons = res.get("reasons") or []
+        if reasons:
+            lines.append("Reasons:")
+            for r in reasons:
+                lines.append(f"  - {r}")
+        _emit(ctx, res, "\n".join(lines))
+        if not res.get("ok"):
+            raise click.exceptions.Exit(1)
+    except click.exceptions.Exit:
+        raise
+    except (DeviceError, BackendError, ValueError) as exc:
         _fail(ctx, exc, code=getattr(exc, "code", None))
 
 
@@ -1254,7 +1548,7 @@ def cmd_syslog(
 
 @cli.group("crash")
 def grp_crash() -> None:
-    """Inspect physical iOS crash reports and distinguish real crashes from Jetsam OOM."""
+    """Inspect Simulator and physical iOS crash reports and distinguish real crashes from Jetsam OOM."""
 
 
 @grp_crash.command("ls")
@@ -1262,7 +1556,7 @@ def grp_crash() -> None:
 @click.option("--process", default=None, help="Filter crash filenames by process/app name.")
 @click.pass_context
 def cmd_crash_ls(ctx: click.Context, limit: int, process: str | None) -> None:
-    """List recent crash / Jetsam reports on a physical iPhone."""
+    """List recent crash / Jetsam reports on a Simulator or physical iPhone."""
     try:
         res = action_crash_list(_device(ctx), limit=limit, process=process)
         items = res["crashes"]
@@ -1311,20 +1605,21 @@ def grp_wda() -> None:
 
 @grp_wda.command("start")
 @click.option("--bundle-id", default=None, help="WDA runner bundle ID (auto-discovered if omitted).")
-@click.option("--port", type=int, default=8100, help="Local forwarded port (default: 8100).")
+@click.option("--port", type=str, default="8100", help="Local forwarded port or 'auto' for non-colliding allocation (default: 8100).")
 @click.option("--mjpeg-port", type=int, default=None, help="Local forwarded port for WDA MJPEG stream 9100 (default: 9100).")
 @click.option("--timeout", type=float, default=25.0, help="Seconds to wait for WDA `/status`.")
 @click.pass_context
 def cmd_wda_start(
     ctx: click.Context,
     bundle_id: str | None,
-    port: int,
+    port: str,
     mjpeg_port: int | None,
     timeout: float,
 ) -> None:
     """Clean stale WDA processes, launch installed WDA, and start USB port forwarding (8100 + 9100)."""
     try:
-        kwargs: dict[str, Any] = {"bundle_id": bundle_id, "port": port, "timeout": timeout}
+        parsed_port = _parse_wda_port(port)
+        kwargs: dict[str, Any] = {"bundle_id": bundle_id, "port": parsed_port, "timeout": timeout}
         if mjpeg_port is not None:
             kwargs["mjpeg_port"] = mjpeg_port
         res = wda_start(_device(ctx), **kwargs)
@@ -1343,20 +1638,21 @@ def cmd_wda_start(
 
 @grp_wda.command("restart")
 @click.option("--bundle-id", default=None, help="WDA runner bundle ID (auto-discovered if omitted).")
-@click.option("--port", type=int, default=8100, help="Local forwarded port (default: 8100).")
+@click.option("--port", type=str, default="8100", help="Local forwarded port or 'auto' for non-colliding allocation (default: 8100).")
 @click.option("--mjpeg-port", type=int, default=None, help="Local forwarded port for WDA MJPEG stream 9100 (default: 9100).")
 @click.option("--timeout", type=float, default=25.0, help="Seconds to wait for WDA `/status`.")
 @click.pass_context
 def cmd_wda_restart(
     ctx: click.Context,
     bundle_id: str | None,
-    port: int,
+    port: str,
     mjpeg_port: int | None,
     timeout: float,
 ) -> None:
     """Stop stale WDA + forwarders and launch a fresh WDA session."""
     try:
-        kwargs: dict[str, Any] = {"bundle_id": bundle_id, "port": port, "timeout": timeout}
+        parsed_port = _parse_wda_port(port)
+        kwargs: dict[str, Any] = {"bundle_id": bundle_id, "port": parsed_port, "timeout": timeout}
         if mjpeg_port is not None:
             kwargs["mjpeg_port"] = mjpeg_port
         res = wda_restart(_device(ctx), **kwargs)
@@ -1441,7 +1737,8 @@ def grp_bridge() -> None:
 def cmd_bridge_ping(ctx: click.Context) -> None:
     """Check whether the in-app `#if DEBUG` bridge is reachable."""
     try:
-        res = BridgeClient(port=ctx.obj["bridge_port"]).ping()
+        res = _bridge_client(ctx).ping()
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Bridge OK ({res['elapsed_ms']}ms): {json.dumps(res['data'], ensure_ascii=False)}")
     except BridgeError as exc:
         _fail(ctx, exc)
@@ -1452,7 +1749,8 @@ def cmd_bridge_ping(ctx: click.Context) -> None:
 def cmd_bridge_state(ctx: click.Context) -> None:
     """Fetch structured JSON app state from `/debug/state` (~10ms)."""
     try:
-        res = BridgeClient(port=ctx.obj["bridge_port"]).state()
+        res = _bridge_client(ctx).state()
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, json.dumps(res["data"], ensure_ascii=False, indent=2))
     except BridgeError as exc:
         _fail(ctx, exc)
@@ -1465,13 +1763,27 @@ def cmd_bridge_state(ctx: click.Context) -> None:
 def cmd_bridge_route(ctx: click.Context, path: str, params: tuple[str, ...]) -> None:
     """Jump directly to an in-app screen/route via `/debug/route`."""
     try:
+        dev: Any = None
+        try:
+            dev = _device(ctx)
+        except DeviceError:
+            dev = None
+        blocked = check_bridge_policy(
+            dev,
+            "bridge_route",
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+        )
+        if blocked is not None:
+            _handle_blocked_or_failed(ctx, blocked)
         parsed: dict[str, str] = {}
         for item in params:
             if "=" not in item:
                 raise ValueError(f"Invalid --param '{item}'. Expected key=value.")
             k, v = item.split("=", 1)
             parsed[k] = v
-        res = BridgeClient(port=ctx.obj["bridge_port"]).route(path, params=parsed or None)
+        res = _bridge_client(ctx).route(path, params=parsed or None)
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Routed to '{path}' ({res['elapsed_ms']}ms): {json.dumps(res['data'], ensure_ascii=False)}")
     except (BridgeError, ValueError) as exc:
         _fail(ctx, exc)
@@ -1482,7 +1794,21 @@ def cmd_bridge_route(ctx: click.Context, path: str, params: tuple[str, ...]) -> 
 def cmd_bridge_reset(ctx: click.Context) -> None:
     """Reset app state via `/debug/reset`."""
     try:
-        res = BridgeClient(port=ctx.obj["bridge_port"]).reset()
+        dev: Any = None
+        try:
+            dev = _device(ctx)
+        except DeviceError:
+            dev = None
+        blocked = check_bridge_policy(
+            dev,
+            "bridge_reset",
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+        )
+        if blocked is not None:
+            _handle_blocked_or_failed(ctx, blocked)
+        res = _bridge_client(ctx).reset()
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Reset OK ({res['elapsed_ms']}ms): {json.dumps(res['data'], ensure_ascii=False)}")
     except BridgeError as exc:
         _fail(ctx, exc)
@@ -1496,8 +1822,24 @@ def cmd_bridge_reset(ctx: click.Context) -> None:
 def cmd_bridge_call(ctx: click.Context, path: str, method: str, body: str | None) -> None:
     """Call a custom debug bridge endpoint (e.g. `/debug/countries?search=Japan`)."""
     try:
+        dev: Any = None
+        try:
+            dev = _device(ctx)
+        except DeviceError:
+            dev = None
+        blocked = check_bridge_policy(
+            dev,
+            "bridge_call",
+            method=method,
+            path=path,
+            backend_pref=ctx.obj["backend"],
+            wda_url=ctx.obj["wda_url"],
+        )
+        if blocked is not None:
+            _handle_blocked_or_failed(ctx, blocked)
         body_obj = json.loads(body) if body else None
-        res = BridgeClient(port=ctx.obj["bridge_port"]).call(path, method=method, body=body_obj)
+        res = _bridge_client(ctx).call(path, method=method, body=body_obj)
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, json.dumps(res["data"], ensure_ascii=False, indent=2))
     except (BridgeError, json.JSONDecodeError) as exc:
         _fail(ctx, exc)
@@ -1544,7 +1886,11 @@ def cmd_sim_terminate(ctx: click.Context, bundle_id: str) -> None:
     """Force-stop an app running in a Simulator."""
     try:
         dev = _device(ctx)
+        blocked = check_terminate_policy(dev, bundle_id, action_name="terminate")
+        if blocked is not None:
+            _handle_blocked_or_failed(ctx, blocked)
         res = sim_terminate(dev.udid, bundle_id)
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Terminated {bundle_id} on {dev.name}")
     except DeviceError as exc:
         _fail(ctx, exc)
@@ -1588,6 +1934,9 @@ def cmd_sim_container(ctx: click.Context, bundle_id: str, container_type: str) -
 @click.option("-f", "--file", "file_path", default=None, help="Script/JSON file path (or '-' for stdin).")
 @click.option("--continue-on-error", is_flag=True, help="Keep executing subsequent steps after an error.")
 @click.option("--step-json", is_flag=True, help="Capture each step's structured JSON output.")
+@click.option("--verify-app", default=None, help="Run post-batch 4-dimensional verification (`iap verify`) for this bundle ID.")
+@click.option("--verify-label", default=None, help="Optional UI element label/text required by `--verify-app`.")
+@click.option("--verify-id", default=None, help="Optional accessibilityIdentifier required by `--verify-app`.")
 @click.pass_context
 def cmd_batch(
     ctx: click.Context,
@@ -1595,21 +1944,29 @@ def cmd_batch(
     file_path: str | None,
     continue_on_error: bool,
     step_json: bool,
+    verify_app: str | None,
+    verify_label: str | None,
+    verify_id: str | None,
 ) -> None:
     """Run multiple `iap` commands in a single process sharing warm backend sessions."""
     try:
         steps = parse_batch_steps(commands_text=commands_text, file_path=file_path)
-        res = run_batch(
-            cli,
-            steps=steps,
-            udid=ctx.obj["udid"],
-            backend=ctx.obj["backend"],
-            wda_url=ctx.obj["wda_url"],
-            bridge_port=ctx.obj["bridge_port"],
-            timeout_scale=ctx.obj["timeout_scale"],
-            continue_on_error=continue_on_error,
-            step_json=step_json,
-        )
+        batch_kwargs: dict[str, Any] = {
+            "steps": steps,
+            "udid": ctx.obj["udid"],
+            "backend": ctx.obj["backend"],
+            "wda_url": ctx.obj["wda_url"],
+            "bridge_port": ctx.obj["bridge_port"],
+            "timeout_scale": ctx.obj["timeout_scale"],
+            "continue_on_error": continue_on_error,
+            "step_json": step_json,
+            "session": ctx.obj.get("session"),
+        }
+        if verify_app is not None:
+            batch_kwargs["verify_app"] = verify_app
+            batch_kwargs["verify_label"] = verify_label
+            batch_kwargs["verify_id"] = verify_id
+        res = run_batch(cli, **batch_kwargs)
         lines = [
             f"Batch: {res['steps_passed']}/{res['steps_total']} passed in {res['elapsed_ms']}ms"
         ]
@@ -1624,9 +1981,22 @@ def cmd_batch(
         shots = res.get("screenshots") or []
         if shots:
             lines.append(f"Screenshots ({len(shots)}): {', '.join(shots)}")
+        ver = res.get("verification")
+        if isinstance(ver, dict):
+            ver_tag = "PASS" if ver.get("ok") else "FAIL"
+            v_proc = ver.get("process_health") or {}
+            lines.append(
+                f"Verification: {ver_tag} ({ver.get('bundle_id')}, "
+                f"pid={v_proc.get('init_pid')}->{v_proc.get('final_pid')}, "
+                f"new_crashes={v_proc.get('new_crash_count', 0)})"
+            )
+            for reason in ver.get("reasons") or []:
+                lines.append(f"  - {reason}")
         _emit(ctx, res, "\n".join(lines))
         if not res["ok"]:
             raise click.exceptions.Exit(1)
+    except click.exceptions.Exit:
+        raise
     except (DeviceError, BackendError, ValueError, json.JSONDecodeError) as exc:
         _fail(ctx, exc, code=getattr(exc, "code", None))
 
@@ -1641,6 +2011,7 @@ def grp_record() -> None:
 @click.option("--max-size", type=int, default=540, help="Maximum video width in pixels (default: 540).")
 @click.option("--fps", type=int, default=20, help="Target recording framerate (default: 20).")
 @click.option("--analyze/--no-analyze", default=True, help="Run live/post 0-Token temporal anomaly analysis (default: on).")
+@click.option("--annotate/--no-annotate", default=False, help="Capture action overlays and burn annotations into MP4 on stop.")
 @click.option("--mjpeg-url", default=None, help="Override WDA MJPEG URL for fallback recording.")
 @click.pass_context
 def cmd_record_start(
@@ -1649,22 +2020,28 @@ def cmd_record_start(
     max_size: int,
     fps: int,
     analyze: bool,
+    annotate: bool,
     mjpeg_url: str | None,
 ) -> None:
     """Start recording the target device (uses daemon stream tee when active, else mjpeg_direct / simctl)."""
     try:
         dev = _device(ctx)
-        res = get_record_manager().start_recording(
+        eff_session = ctx.obj.get("session") or current_session()
+        res = action_record_start(
             dev,
             out_path=out_path,
             max_size=max_size,
             fps=fps,
             analyze=analyze,
+            annotate=annotate,
             mjpeg_url=mjpeg_url,
+            session=eff_session or None,
+            record_manager=get_record_manager(),
         )
+        ann_str = ", annotate=True" if res.get("annotate") else ""
         msg = (
             f"Recording started on {dev.udid} -> {res['path']} "
-            f"(mode={res['mode']}, fps={res['fps']}, max_size={res['max_size']}, pid={res.get('pid')})"
+            f"(mode={res['mode']}, fps={res['fps']}, max_size={res['max_size']}, pid={res.get('pid')}{ann_str})"
         )
         _emit(ctx, res, msg)
     except (DeviceError, BackendError, RuntimeError, ValueError) as exc:
@@ -1675,25 +2052,27 @@ def cmd_record_start(
 @click.option("--analyze/--no-analyze", default=None, help="Override whether to run temporal anomaly analysis on stop.")
 @click.pass_context
 def cmd_record_stop(ctx: click.Context, analyze: bool | None) -> None:
-    """Stop active recording, finalize MP4 moov atom, and return optional temporal anomaly summary."""
+    """Stop active recording, finalize MP4 moov atom, and return optional temporal anomaly/annotation summary."""
     try:
         dev = _device(ctx)
-        res = get_record_manager().stop_recording(dev.udid, analyze=analyze)
-        msg = (
-            f"Recording stopped: {res['path']} ({res['bytes']} bytes, "
-            f"{res['duration_ms']}ms, mode={res['mode']})"
+        eff_session = ctx.obj.get("session") or current_session()
+        as_json = bool(ctx.obj.get("json_output"))
+
+        def _fmt_stop(result: dict[str, Any]) -> str:
+            if as_json:
+                return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+            return format_record_stop_text(result) + "\n"
+
+        res = action_record_stop(
+            dev,
+            analyze=analyze,
+            session=eff_session or None,
+            record_manager=get_record_manager(),
+            json_output=as_json,
+            format_result=_fmt_stop,
         )
-        analysis = res.get("analysis")
-        if isinstance(analysis, dict):
-            msg += (
-                f"\nAnalysis: frames={analysis['frames_analyzed']}, "
-                f"transitions={analysis['transitions_count']}, "
-                f"flashes={analysis['flash_count']}, "
-                f"black={analysis['black_frame_count']}, "
-                f"white={analysis['white_frame_count']}, "
-                f"anomalies={analysis['anomalies_detected']}"
-            )
-        _emit(ctx, res, msg)
+        if not res.get("_annotation_deferred"):
+            _emit(ctx, res, format_record_stop_text(res))
     except (DeviceError, BackendError, RuntimeError, ValueError) as exc:
         _fail(ctx, exc, code=getattr(exc, "code", None))
 
@@ -1704,7 +2083,11 @@ def cmd_record_status(ctx: click.Context) -> None:
     """Check whether a recording is currently active for the target device."""
     try:
         dev = _device(ctx)
-        res = get_record_manager().status(dev.udid)
+        eff_session = ctx.obj.get("session") or current_session()
+        if eff_session:
+            res = get_record_manager().status(dev.udid, session=eff_session)
+        else:
+            res = get_record_manager().status(dev.udid)
         if res.get("recording"):
             msg = (
                 f"Recording active on {dev.udid}: {res.get('path')} "
@@ -1732,12 +2115,30 @@ def cmd_record_analyze(
 ) -> None:
     """Run 0-Token 48x48 grayscale temporal anomaly analysis on an existing MP4 recording."""
     try:
-        res = analyze_video_file(
-            video_path,
-            transition_threshold=transition_threshold,
-            flash_return_threshold=flash_return_threshold,
-            flash_jump_threshold=flash_jump_threshold,
-        )
+        resolved_udid = ""
+        try:
+            resolved_udid = _device(ctx).udid
+        except DeviceError:
+            resolved_udid = (ctx.obj.get("udid") or "").strip()
+        eff_session = ctx.obj.get("session") or current_session() or ""
+        mgr = get_record_manager()
+        analyze_fn = getattr(mgr, "analyze_recording", None)
+        if callable(analyze_fn):
+            res = analyze_fn(
+                video_path,
+                udid=resolved_udid,
+                session=eff_session,
+                transition_threshold=transition_threshold,
+                flash_return_threshold=flash_return_threshold,
+                flash_jump_threshold=flash_jump_threshold,
+            )
+        else:
+            res = analyze_video_file(
+                video_path,
+                transition_threshold=transition_threshold,
+                flash_return_threshold=flash_return_threshold,
+                flash_jump_threshold=flash_jump_threshold,
+            )
         msg = (
             f"Analyzed {res['path']} ({res['frames_analyzed']} frames, {res['duration_ms']}ms, "
             f"fps={res['effective_fps']}, elapsed={res['analyze_elapsed_ms']}ms): "
@@ -1762,6 +2163,12 @@ def grp_daemon() -> None:
 @click.option("--stream-max-size", type=int, default=540, help="Maximum stream frame width in pixels (default: 540).")
 @click.option("--stream-fps", type=int, default=15, help="Target stream FPS (default: 15).")
 @click.option("--mjpeg-url", default=None, help="Optional explicit WDA MJPEG URL (default: auto from WDA state / port 9100).")
+@click.option(
+    "--policy",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Path to immutable host-side safety policy JSON file.",
+)
 @click.pass_context
 def cmd_daemon_start(
     ctx: click.Context,
@@ -1771,10 +2178,15 @@ def cmd_daemon_start(
     stream_max_size: int,
     stream_fps: int,
     mjpeg_url: str | None,
+    policy: str | None,
 ) -> None:
     """Start the local Unix-socket daemon."""
     try:
         start_kwargs: dict[str, Any] = {"idle_timeout": idle_timeout, "foreground": foreground}
+        if ctx.obj.get("session"):
+            start_kwargs["session"] = ctx.obj["session"]
+        if policy is not None:
+            start_kwargs["policy_path"] = policy
         if stream:
             start_kwargs["stream"] = True
             start_kwargs["stream_max_size"] = stream_max_size
@@ -1784,14 +2196,16 @@ def cmd_daemon_start(
             if mjpeg_url:
                 start_kwargs["mjpeg_url"] = mjpeg_url
         res = start_daemon(**start_kwargs)
+        _handle_blocked_or_failed(ctx, res)
         status = "already running" if res.get("already_running") else "started"
-        extra = f", streams={len(res.get('streams') or {})}" if res.get("streams") else ""
+        extras: list[str] = []
+        if res.get("streams"):
+            extras.append(f"streams={len(res.get('streams') or {})}")
+        if res.get("policy_active") and res.get("policy_hash"):
+            extras.append(f"policy={str(res['policy_hash'])[:8]}")
+        extra = f", {', '.join(extras)}" if extras else ""
         msg = f"Daemon {status} (pid={res.get('pid')}, socket={res['socket']}{extra})"
-        if not res.get("ok", True):
-            msg += f"\nError: {res.get('error', 'Failed to start background stream')}"
         _emit(ctx, res, msg)
-        if not res.get("ok", True):
-            raise click.exceptions.Exit(1)
     except click.exceptions.Exit:
         raise
     except Exception as exc:
@@ -1811,12 +2225,15 @@ def grp_daemon_stream() -> None:
 def cmd_daemon_stream_start(ctx: click.Context, mjpeg_url: str | None, max_size: int, fps: int) -> None:
     """Start a background frame stream for the target device inside the running daemon."""
     try:
-        res = daemon_stream_start(
-            udid=ctx.obj.get("udid"),
-            mjpeg_url=mjpeg_url,
-            max_size=max_size,
-            fps=fps,
-        )
+        stream_start_kwargs: dict[str, Any] = {
+            "udid": ctx.obj.get("udid"),
+            "mjpeg_url": mjpeg_url,
+            "max_size": max_size,
+            "fps": fps,
+        }
+        if ctx.obj.get("session"):
+            stream_start_kwargs["session"] = ctx.obj["session"]
+        res = daemon_stream_start(**stream_start_kwargs)
         if not res.get("ok"):
             _fail(ctx, res.get("error", "Failed to start daemon stream"))
         msg = (
@@ -1835,7 +2252,8 @@ def cmd_daemon_stream_start(ctx: click.Context, mjpeg_url: str | None, max_size:
 def cmd_daemon_stream_stop(ctx: click.Context) -> None:
     """Stop a background frame stream inside the running daemon (or all streams if no -u specified)."""
     try:
-        res = daemon_stream_stop(udid=ctx.obj.get("udid"))
+        sess = ctx.obj.get("session")
+        res = daemon_stream_stop(udid=ctx.obj.get("udid"), session=sess) if sess else daemon_stream_stop(udid=ctx.obj.get("udid"))
         _emit(ctx, res, f"Stream stopped (udid={res.get('udid')}, stopped={res.get('stopped')})")
     except Exception as exc:
         _fail(ctx, exc)
@@ -1846,7 +2264,8 @@ def cmd_daemon_stream_stop(ctx: click.Context) -> None:
 def cmd_daemon_stream_status(ctx: click.Context) -> None:
     """Inspect active background frame streams inside the running daemon."""
     try:
-        res = daemon_stream_status(udid=ctx.obj.get("udid"))
+        sess = ctx.obj.get("session")
+        res = daemon_stream_status(udid=ctx.obj.get("udid"), session=sess) if sess else daemon_stream_status(udid=ctx.obj.get("udid"))
         if not res.get("daemon_running"):
             msg = "Daemon is not running (no active streams)."
         elif ctx.obj.get("udid"):
@@ -1881,7 +2300,8 @@ def cmd_daemon_stream_status(ctx: click.Context) -> None:
 @click.pass_context
 def cmd_daemon_status(ctx: click.Context, check: bool) -> None:
     """Check whether the local daemon is running."""
-    res = daemon_status()
+    sess = ctx.obj.get("session")
+    res = daemon_status(session=sess) if sess else daemon_status()
     if res.get("running"):
         extras: list[str] = []
         streams = res.get("streams") or {}
@@ -1904,24 +2324,52 @@ def cmd_daemon_status(ctx: click.Context, check: bool) -> None:
 
 @grp_daemon.command("restart")
 @click.option("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT, help="Idle auto-exit timeout in seconds.")
+@click.option(
+    "--policy",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Path to immutable host-side safety policy JSON file.",
+)
 @click.pass_context
-def cmd_daemon_restart(ctx: click.Context, idle_timeout: int) -> None:
+def cmd_daemon_restart(ctx: click.Context, idle_timeout: int, policy: str | None) -> None:
     """Restart the local daemon to reset cached `axe serve` / WDA sessions."""
     try:
-        res = restart_daemon(idle_timeout=idle_timeout)
+        restart_kwargs: dict[str, Any] = {"idle_timeout": idle_timeout}
+        if ctx.obj.get("session"):
+            restart_kwargs["session"] = ctx.obj["session"]
+        if policy is not None:
+            restart_kwargs["policy_path"] = policy
+        res = restart_daemon(**restart_kwargs)
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Daemon restarted (pid={res.get('pid')}, socket={res['socket']})")
+    except click.exceptions.Exit:
+        raise
     except Exception as exc:
         _fail(ctx, exc)
 
 
 @grp_daemon.command("reset")
 @click.option("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT, help="Idle auto-exit timeout in seconds.")
+@click.option(
+    "--policy",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Path to immutable host-side safety policy JSON file.",
+)
 @click.pass_context
-def cmd_daemon_reset(ctx: click.Context, idle_timeout: int) -> None:
+def cmd_daemon_reset(ctx: click.Context, idle_timeout: int, policy: str | None) -> None:
     """Alias for `iap daemon restart` (recycles cached `axe serve` / WDA sessions)."""
     try:
-        res = restart_daemon(idle_timeout=idle_timeout)
+        restart_kwargs: dict[str, Any] = {"idle_timeout": idle_timeout}
+        if ctx.obj.get("session"):
+            restart_kwargs["session"] = ctx.obj["session"]
+        if policy is not None:
+            restart_kwargs["policy_path"] = policy
+        res = restart_daemon(**restart_kwargs)
+        _handle_blocked_or_failed(ctx, res)
         _emit(ctx, res, f"Daemon reset (pid={res.get('pid')}, socket={res['socket']})")
+    except click.exceptions.Exit:
+        raise
     except Exception as exc:
         _fail(ctx, exc)
 
@@ -1930,7 +2378,8 @@ def cmd_daemon_reset(ctx: click.Context, idle_timeout: int) -> None:
 @click.pass_context
 def cmd_daemon_stop(ctx: click.Context) -> None:
     """Stop the local daemon and cleanly close cached `axe serve` / WDA sessions."""
-    res = stop_daemon()
+    sess = ctx.obj.get("session")
+    res = stop_daemon(session=sess) if sess else stop_daemon()
     _emit(ctx, res, f"Daemon stopped (socket={res['socket']})")
 
 

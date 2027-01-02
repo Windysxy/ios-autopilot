@@ -2,6 +2,42 @@
 
 All notable changes to `ios-autopilot` (`iap`) will be documented in this file.
 
+## [0.8.0] - 2027-01-02
+
+### Added
+- **Multi-session daemon isolation (`-S / --session`) & two-phase `protocol: 2` disconnect protection (`entrypoint.py`, `daemon.py`, `cli.py`, `ui_tree.py`, `vision.py`, `stream.py`)**:
+  - Added global `-S / --session <name>` (and `IAP_SESSION`) to isolate daemon sockets (extending the existing 96-byte macOS `AF_UNIX sun_path` fallback), UI element caches, `_STATE_RING`, screenshot metadata, and recording sessions across concurrent agents while keeping physical `device_lock` and WDA state shared per UDID.
+  - Upgraded `iap daemon` to a multithreaded `accept()` loop so control RPCs (`ping`, `stream_status`, `invalidate`, `shutdown`) respond in `<1ms` without waiting on `exec_lock`; lock-free `invalidate` pops cached backends immediately and defers `.close()` until active CLI execution finishes.
+  - Added `"protocol": 2` two-phase handshake (`MSG_PEEK | MSG_DONTWAIT` client liveness check + `{"phase":"dispatched"}` receipt): if the daemon disconnects after dispatching a mutating command, `entrypoint.py` refuses to replay locally and exits with code `2` and `error_code="uncertain_action_outcome"`.
+- **Three-space iOS coordinate contract (`--space [points|capture|pixels]`) (`vision.py`, `actions.py`, `cli.py`)**:
+  - `save_ref_meta` now stores `output_size`, `native_pixel_size`, and `screen_size` across all screenshot exits (preserving previously known Retina `native_pixel_size` on downsampled stream frames), and `iap snap` / `iap observe` print an explicit `(540x1174 capture px; device=402x874 pt — use --space capture for image pixel coords)` hint.
+  - `click`, `type` (now supporting `--xy`, `--enter`, `--guard-*`, and `--state`), and `swipe` convert coordinates once at Step-0 with strict bounds checks (`coordinate_out_of_bounds`) and `coord_space_warning` when `--guard-ref` is used without an explicit `--space`.
+- **Dual-layer `--state <state_id>` optimistic concurrency lock (`models.py`, `ui_tree.py`, `actions.py`, `cli.py`)**:
+  - `iap tree` and `iap observe` emit `[state=st_...]` and pin the observation's `FrameData` inside `_STATE_RING[(udid, session)]` so multi-second LLM thinking pauses never lose the reference frame to the 16-frame `FrameSlot` ring.
+  - Passing `--state` runs Tier-0 (`<1ms` token check), Tier-A (`<10ms` zero-tree `same_frame` / `full_mad <= 1.0` / `roi_mad <= 8.0` check with orientation-flip guard), and Tier-B lazy structural verification (auto-following small layout shifts within `max(12, round(0.03 * min(w, h)))` pt or aborting on foreground app changes / new modal windows).
+- **Intra-window Z-order occlusion pruning & 16x16 blind-spot grid (`ui_tree.py`)**:
+  - Added reverse post-order intra-window geometric occlusion pruning (deterministic system opaque roles `Alert`/`Sheet`/`Keyboard`/`NavigationBar`/`TabBar`/`Toolbar` with 2pt inset + strict full-screen pushed-page content-density check that never prunes buttons beneath transparent SwiftUI onboarding overlays).
+  - Upgraded blind-spot detection to a 16x16 spatial coverage grid for large `WebView`/`Map`/`MTKView`/`Canvas`/`FlutterView` surfaces (`uncovered_surface_ratio >= 0.45`) plus `unlabeled_icons_only` detection.
+- **Physical hybrid `IndigoHID` fast touch, multi-device port allocation & automatic `bridge` USB forwarding (`backends/wda.py`, `backends/coredevice.py`, `wda_manager.py`, `bridge.py`, `diagnostics.py`)**:
+  - Added `CoreDeviceHidPool` hosted on a dedicated daemon `asyncio` thread with 4-orientation physical digitizer coordinate inverse transform (activating only when `tunneld` `:49151` is running or in L3 no-WDA mode, and falling back smoothly on `ImportError` when `pymobiledevice3` is installed in an external environment).
+  - Tuned WDA `tap` pause (`60ms -> 15ms`), injected `maxTypingFrequency=600` and `accessibilityDeadline=1.5`, and implemented `type_text(..., verify=True)` read-back verification.
+  - Added `iap wda start --port auto` multi-device port allocation, automatic physical `usbmux` port forwarding for `iap bridge` (auto-selecting `18283..18299` if `18282` is taken by a Simulator), and `tunneld`/in-process `pymobiledevice3`/AXe capability checks in `iap doctor`.
+- **Lock-free offline MP4 trajectory & blocked-action annotation (`annotator.py`, `stream.py`, `actions.py`, `cli.py`)**:
+  - Added `iap record start --annotate` tracking exact written MP4 frame indices and action events (both normal and blocked), projecting iOS logical points to MP4 pixel space, and rendering blue/green action rings/arrows and `#EF4444` red blocked badges via Pillow + `ffmpeg` outside `exec_lock` (or inline inside `iap batch` to keep batch JSON intact).
+- **Batch structured `fallbacks` & dual-mode hard-abort (`batch.py`, `cli.py`)**:
+  - Added structured JSON `fallbacks` for selector retries alongside `_HARD_ABORT_ERROR_CODES` (extracted reliably in both text and JSON modes) that skip remaining fallbacks and override `--continue-on-error` to cancel speculative tail steps.
+- **Immutable host guardrails (`policy.py`, `daemon.py`, `actions.py`, `cli.py`)**:
+  - Added pure-stdlib frozen `DaemonPolicy` (`iap daemon start --stream --policy policy.json`) enforcing `allow_apps`, `readonly_apps` (blocking `type --enter`, `key enter`, `scroll-to --click`, `terminate`/`sim terminate`, and mutating `bridge` calls), and `block_labels` (including raw `--xy` / `--space capture` bounding-box reverse lookup).
+  - Blocked client forwarding/overwriting of `IAP_POLICY*` / `IAP_ALLOW_APPS` / `IAP_READONLY_APPS` / `IAP_BLOCK_LABELS` and guarded `daemon start` / `daemon restart` against policy stripping (`daemon_policy_mismatch`).
+- **Simulator `.ips` crash inspection & four-dimensional `iap verify` (`device.py`, `models.py`, `actions.py`, `batch.py`, `cli.py`)**:
+  - Unlocked `iap crash ls|latest` on Simulators by scanning `~/Library/Logs/DiagnosticReports/*.ips` strictly scoped to the target Simulator UDID (sharing the real-crash vs Jetsam classifier with physical devices).
+  - Added `iap verify --bundle-id <id>` and `iap batch --verify-app <id>` returning a four-dimensional `EvidenceReceipt` (UI foreground + element assertion, cross-PID / `.ips` crash health with cold-start handling, recording visual health, and pass/fail verdict).
+
+### Fixed
+- **Static-frame `--wait-stable` & `--guard-ref` false fallback (`stream.py`, `vision.py`, `actions.py`)**: Added `FrameSlot.stream_alive` so live static streams return immediately from memory instead of falling back to slow `backend.screenshot()`, and added a resolution gate so `--preset standard` (`1080px`) bypasses 540px/50%-scaled stream frames.
+- **Simulator zero-disk video stream & Xcode 27.2 clipboard reliability (`stream.py`, `backends/simulator.py`)**: Switched Simulator streaming to `axe stream-video --format raw` (with `simctl io ... --type=jpeg -` stdout pipe fallback and Pillow `draft()` 540px downsampling), injected `AXE_NO_TESTMANAGERD_RESTART=1`, upgraded non-ASCII paste and clipboard restore to 3-tier `axe clipboard copy --stdin` -> legacy `axe clipboard` -> `simctl pbcopy`, and resolved Simulator `fg_bundle_id` via cached root `pid -> launchctl list`.
+- **Pre-type click block bypass & CLI blocked exit codes (`actions.py`, `cli.py`)**: Fixed `action_type` ignoring blocked `action_click` return values, standardized non-zero `Blocked [<code>]:` handling across all mutating CLI subcommands, and corrected `simctl privacy` documentation to list the 10 verified supported services and pre-launch order.
+
 ## [0.7.1] - 2027-01-02
 
 ### Fixed
